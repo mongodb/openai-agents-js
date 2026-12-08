@@ -2,8 +2,8 @@ import type { MongoClient } from "mongodb";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { MongoDBSession } from "../src/index.js";
 import { VERSION } from "../src/version.js";
-import { FakeMongoClient } from "./fakeMongo.js";
-import type { FakeCollection } from "./fakeMongo.js";
+import { FakeMongoClient } from "./helpers/localMongodb.js";
+import type { FakeCollection } from "./helpers/localMongodb.js";
 import {
   MESSAGES,
   SESSIONS,
@@ -14,7 +14,7 @@ import {
 
 // `MongoDBSession.fromUri()` constructs the driver's client, so the driver is replaced here.
 vi.mock("mongodb", async () => {
-  const { FakeMongoClient } = await import("./fakeMongo.js");
+  const { FakeMongoClient } = await import("./helpers/localMongodb.js");
   return { MongoClient: FakeMongoClient };
 });
 
