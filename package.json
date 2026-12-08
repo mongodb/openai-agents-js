@@ -1,0 +1,61 @@
+{
+  "name": "@mongodb/openai-agents-js",
+  "version": "0.0.0",
+  "description": "MongoDB integrations for the OpenAI Agents SDK for TypeScript",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mongodb-developer/openai-agents-js.git"
+  },
+  "homepage": "https://github.com/mongodb-developer/openai-agents-js#readme",
+  "bugs": {
+    "url": "https://github.com/mongodb-developer/openai-agents-js/issues"
+  },
+  "keywords": [
+    "mongodb",
+    "openai",
+    "openai-agents",
+    "session",
+    "session-store"
+  ],
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./session-store": {
+      "types": "./dist/session-store/src/index.d.ts",
+      "default": "./dist/session-store/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:live": "node --import tsx tests/helpers/require-live.ts && vitest run .live.test.ts",
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "npm run typecheck && npm run format:check && npm test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "peerDependencies": {
+    "@openai/agents-core": ">=0.22.0 <0.23.0",
+    "mongodb": "^6.18.0 || ^7.0.0"
+  },
+  "devDependencies": {
+    "@openai/agents-core": "0.22.0",
+    "@types/node": "26.6.6",
+    "mongodb": "7.9.0",
+    "prettier": "3.9.10",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.0",
+    "zod": "4.6.7"
+  }
+}
