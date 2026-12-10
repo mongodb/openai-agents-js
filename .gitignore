@@ -6,3 +6,17 @@ tmp/
 .env.*
 !.env.example
 .DS_Store
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+
+# Tooling
+*.tsbuildinfo
+.copilot/
