@@ -33,13 +33,15 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
     "test": "vitest run",
     "test:live": "node --import tsx tests/helpers/require-live.ts && vitest run .live.test.ts",
     "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "check": "npm run typecheck && npm run format:check && npm test"
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm test"
   },
   "engines": {
     "node": ">=22"
@@ -49,12 +51,16 @@
     "mongodb": "^6.18.0 || ^7.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@openai/agents-core": "0.23.2",
     "@types/node": "26.6.6",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "mongodb": "7.9.0",
     "prettier": "3.9.10",
     "tsx": "4.23.15",
-    "typescript": "7.0.2",
+    "typescript": "6.0.3",
+    "typescript-eslint": "^8.75.0",
     "vitest": "5.1.0",
     "zod": "4.6.7"
   }

@@ -8,6 +8,8 @@ import { isDeepStrictEqual } from "node:util";
  * against a real server.
  */
 
+// Test stand-in for arbitrary driver documents.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Doc = Record<string, any>;
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
