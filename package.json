@@ -45,11 +45,11 @@
     "node": ">=22"
   },
   "peerDependencies": {
-    "@openai/agents-core": ">=0.22.0 <0.23.0",
+    "@openai/agents-core": ">=0.22.0 <0.24.0",
     "mongodb": "^6.18.0 || ^7.0.0"
   },
   "devDependencies": {
-    "@openai/agents-core": "0.22.0",
+    "@openai/agents-core": "0.23.2",
     "@types/node": "26.6.6",
     "mongodb": "7.9.0",
     "prettier": "3.9.10",

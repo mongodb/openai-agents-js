@@ -15,7 +15,7 @@ This document records the main design decisions behind the TypeScript MongoDB `S
 | Component | TypeScript (this package) | Python (the benchmark) |
 |---|---|---|
 | Package | `@mongodb/openai-agents-js`, imported from the `@mongodb/openai-agents-js/session-store` subpath | `openai-agents` 0.14.2+, extra `openai-agents[mongodb]` |
-| SDK | `@openai/agents-core` `>=0.22.0 <0.23.0` (validated: 0.22.0) | Same package |
+| SDK | `@openai/agents-core` `>=0.22.0 <0.24.0` (validated: 0.22.0, 0.23.2) | Same package |
 | MongoDB driver | Node.js driver `mongodb` `^6.18.0 \|\| ^7.0.0` (validated: 6.18.0, 7.9.0; 6.18 is the floor because `appendMetadata` first appears there) | PyMongo `AsyncMongoClient`, `pymongo>=4.14` |
 | Runtime | Node.js 22+, ESM, `.d.ts` types | Python 3.10+ |
 | Exported | `MongoDBSession`; types `MongoDBSessionOptions`, `MongoDBSessionFromUriOptions` | `MongoDBSession` |

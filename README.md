@@ -28,7 +28,7 @@ To let the session own its client, use `MongoDBSession.fromUri(uri, { sessionId 
 | `sessionsCollection` | `agent_sessions` |
 | `messagesCollection` | `agent_messages` |
 
-Requirements: Node.js 22+, `@openai/agents-core` 0.22, and the `mongodb` driver 6.18+ or 7. Both are peer dependencies.
+Requirements: Node.js 22+, `@openai/agents-core` 0.22 or 0.23, and the `mongodb` driver 6.18+ or 7. Both are peer dependencies.
 
 ## Development
 
