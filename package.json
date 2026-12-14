@@ -5,11 +5,11 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mongodb-developer/openai-agents-js.git"
+    "url": "git+https://github.com/mongodb/openai-agents-js.git"
   },
-  "homepage": "https://github.com/mongodb-developer/openai-agents-js#readme",
+  "homepage": "https://github.com/mongodb/openai-agents-js#readme",
   "bugs": {
-    "url": "https://github.com/mongodb-developer/openai-agents-js/issues"
+    "url": "https://github.com/mongodb/openai-agents-js/issues"
   },
   "keywords": [
     "mongodb",

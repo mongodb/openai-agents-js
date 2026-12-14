@@ -20,3 +20,6 @@ Thumbs.db
 # Tooling
 *.tsbuildinfo
 .copilot/
+
+# Preliminary design docs, not part of the public repo
+docs/

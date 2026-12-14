@@ -38,8 +38,6 @@ npm run check                                              # typecheck, format, 
 AGENTS_MONGODB_TEST_URL=mongodb://127.0.0.1:27017 npm run test:live
 ```
 
-The design is in [docs/design.md](docs/design.md).
-
 ## License
 
 Apache-2.0
