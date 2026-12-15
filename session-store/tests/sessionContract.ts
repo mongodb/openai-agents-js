@@ -262,6 +262,36 @@ export function describeMongoDBSessionContract(
     });
   });
 
+  describe("item shape", () => {
+    test.each([null, 42, "text", [1], {}, { content: "no type or role" }])(
+      "rejects the item %j without consuming sequence numbers",
+      async (item) => {
+        const session = open();
+
+        await expect(
+          session.addItems([user("one"), item as unknown as AgentInputItem]),
+        ).rejects.toThrow("type or role");
+        await session.addItems([user("two")]);
+
+        expect(texts(await session.getItems())).toEqual(["two"]);
+        expect((await messageDocs())[0]?.seq).toBe(0);
+      },
+    );
+
+    test("stored objects without a type or role do not displace valid history", async () => {
+      const session = open();
+      await session.addItems([user("one"), user("two")]);
+      await insertMessageDoc({
+        seq: 50,
+        generation: 0,
+        message_data: ["{}", '{"content":"x"}'],
+      });
+
+      expect(texts(await session.getItems(1))).toEqual(["two"]);
+      expect(texts([await session.popItem()])).toEqual(["two"]);
+    });
+  });
+
   describe("malformed-only history", () => {
     test("is discarded by one popItem call that returns undefined", async () => {
       const session = open();

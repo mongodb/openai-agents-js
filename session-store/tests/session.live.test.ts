@@ -53,6 +53,36 @@ describe.skipIf(!url)("MongoDBSession with a MongoDB server", () => {
     database: () => database,
   });
 
+  test("reads history from the primary on a client that prefers secondaries", async () => {
+    const reads: Array<{ collection: unknown; mode: unknown }> = [];
+    const secondaryClient = new MongoClient(url!, {
+      serverSelectionTimeoutMS: 5_000,
+      readPreference: "secondaryPreferred",
+      monitorCommands: true,
+    });
+    extraClients.push(secondaryClient);
+    secondaryClient.on("commandStarted", (event) => {
+      if (event.commandName === "find") {
+        reads.push({
+          collection: event.command.find,
+          mode: event.command.$readPreference?.mode,
+        });
+      }
+    });
+    const session = open("primary-reads", secondaryClient);
+    await session.addItems([user("one")]);
+
+    await session.getItems();
+
+    expect(reads.length).toBeGreaterThan(0);
+    // A direct connection reports primaryPreferred for primary reads, so check the client's
+    // preference is not applied rather than an exact mode.
+    for (const read of reads) {
+      expect(read.mode).not.toBe("secondaryPreferred");
+    }
+    expect(reads.map((read) => read.collection)).toContain(MESSAGES);
+  });
+
   test("creates the indexes the queries rely on", async () => {
     await open("indexes").getItems();
 

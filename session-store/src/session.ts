@@ -123,16 +123,16 @@ export class MongoDBSession implements Session {
     attributeClient(client);
 
     const db = client.db(database);
-    // The generation is the authority for which history is visible, so it is read from the
-    // primary whatever read preference the client uses.
+    // The generation selects which history is visible, and the messages must be at least as
+    // current as it. Both are read from the primary whatever read preference the client uses.
     this.#sessions = db.collection<SessionDocument>(sessionsCollection, {
       ...DECODE_OPTIONS,
       readPreference: "primary",
     });
-    this.#messages = db.collection<MessageDocument>(
-      messagesCollection,
-      DECODE_OPTIONS,
-    );
+    this.#messages = db.collection<MessageDocument>(messagesCollection, {
+      ...DECODE_OPTIONS,
+      readPreference: "primary",
+    });
     this.#namespaceKey = JSON.stringify([
       database,
       sessionsCollection,
@@ -454,10 +454,21 @@ function integerOr(value: unknown, fallback: number): number {
     : fallback;
 }
 
+/** An SDK item is an object with a string `type` or `role`. */
+function isItemEnvelope(value: unknown): value is AgentInputItem {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const { type, role } = value as { type?: unknown; role?: unknown };
+  return typeof type === "string" || typeof role === "string";
+}
+
 function serializeItem(item: AgentInputItem): string {
-  const serialized = JSON.stringify(item);
+  const serialized = isItemEnvelope(item) ? JSON.stringify(item) : undefined;
   if (typeof serialized !== "string") {
-    throw new TypeError("Session items must be JSON-serializable objects.");
+    throw new TypeError(
+      "Session items must be JSON-serializable objects with a type or role.",
+    );
   }
   return serialized;
 }
@@ -468,9 +479,7 @@ function decodeItem(raw: unknown): AgentInputItem | undefined {
   }
   try {
     const item: unknown = JSON.parse(raw);
-    return item !== null && typeof item === "object" && !Array.isArray(item)
-      ? (item as AgentInputItem)
-      : undefined;
+    return isItemEnvelope(item) ? item : undefined;
   } catch {
     return undefined;
   }
