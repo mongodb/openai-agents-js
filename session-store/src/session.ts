@@ -263,21 +263,15 @@ export class MongoDBSession implements Session {
 
   async popItem(): Promise<AgentInputItem | undefined> {
     await this.#ensureIndexes();
-    let generation = await this.#getGeneration();
-
-    // Remove empty markers left when an earlier pop claimed an item but could not delete its
-    // document. They hold no items, so a failure here must not block this pop.
-    await ignoreFailure(
-      this.#messages.deleteMany({
-        session_id: this.sessionId,
-        ...generationQuery(generation),
-        message_data: [],
-      }),
-    );
+    // The generation lives in the sessions collection, so it is read once to select the live
+    // documents. A clear that lands after this read overlaps the pop, so returning an item
+    // from the history it hid is a valid ordering. Nothing runs after the claim that could
+    // fail and lose the claimed item.
+    const generation = await this.#getGeneration();
 
     while (true) {
       // Atomically claim the last item of the newest document. Concurrent pops therefore
-      // receive different items.
+      // receive different items, and an empty history yields no document.
       const doc = await this.#messages.findOneAndUpdate(
         {
           session_id: this.sessionId,
@@ -287,16 +281,6 @@ export class MongoDBSession implements Session {
         [{ $set: { message_data: WITHOUT_LAST_ITEM } }],
         { sort: { seq: -1 }, returnDocument: "before" },
       );
-
-      const currentGeneration = await this.#getGeneration();
-      if (currentGeneration !== generation) {
-        // The history was cleared meanwhile, so the claimed item no longer exists.
-        if (doc) {
-          await ignoreFailure(this.#messages.deleteOne({ _id: doc._id }));
-        }
-        generation = currentGeneration;
-        continue;
-      }
       if (!doc) {
         return undefined;
       }
@@ -309,7 +293,7 @@ export class MongoDBSession implements Session {
       const claimed = isBatch ? raw[raw.length - 1] : raw;
       if (!isBatch || raw.length === 1) {
         // The item is already claimed, so a failed cleanup must not surface as a failed pop.
-        // The next pop retries it.
+        // A leftover empty document is skipped by reads and pops and removed by the next clear.
         await ignoreFailure(
           this.#messages.deleteOne({ _id: doc._id, message_data: [] }),
         );

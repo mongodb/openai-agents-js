@@ -412,19 +412,18 @@ describe("MongoDBSession with an in-memory client", () => {
     test("pops from a group added after the pop started", async () => {
       const session = open();
       await session.addItems([user("older")]);
-      const popStarted = gate();
+      const generationRead = gate();
       const allowClaim = gate();
-      const deleteMany = messages().deleteMany.bind(messages());
-      vi.spyOn(messages(), "deleteMany").mockImplementationOnce(
-        async (filter) => {
-          popStarted.release();
-          await allowClaim.released;
-          return deleteMany(filter);
-        },
-      );
+      const findOne = sessions().findOne.bind(sessions());
+      vi.spyOn(sessions(), "findOne").mockImplementationOnce(async (filter) => {
+        const result = await findOne(filter);
+        generationRead.release();
+        await allowClaim.released;
+        return result;
+      });
 
       const popping = session.popItem();
-      await popStarted.released;
+      await generationRead.released;
       await session.addItems([user("newer")]);
       allowClaim.release();
 
@@ -432,7 +431,7 @@ describe("MongoDBSession with an in-memory client", () => {
       expect(texts(await session.getItems())).toEqual(["older"]);
     });
 
-    test("does not return an item claimed from a history that was then cleared", async () => {
+    test("returns an item it claimed before a clear and leaves the new history intact", async () => {
       const session = open();
       await session.addItems([user("old")]);
       const claimFinished = gate();
@@ -453,8 +452,31 @@ describe("MongoDBSession with an in-memory client", () => {
       await session.addItems([user("new")]);
       allowReturn.release();
 
-      expect(texts([await popping])).toEqual(["new"]);
-      expect(await session.getItems()).toEqual([]);
+      expect(texts([await popping])).toEqual(["old"]);
+      expect(texts(await session.getItems())).toEqual(["new"]);
+    });
+
+    test("pops nothing from a history cleared after its generation was read", async () => {
+      const session = open();
+      await session.addItems([user("old")]);
+      const generationRead = gate();
+      const allowClaim = gate();
+      const findOne = sessions().findOne.bind(sessions());
+      vi.spyOn(sessions(), "findOne").mockImplementationOnce(async (filter) => {
+        const result = await findOne(filter);
+        generationRead.release();
+        await allowClaim.released;
+        return result;
+      });
+
+      const popping = session.popItem();
+      await generationRead.released;
+      await session.clearSession();
+      await session.addItems([user("new")]);
+      allowClaim.release();
+
+      expect(await popping).toBeUndefined();
+      expect(texts(await session.getItems())).toEqual(["new"]);
     });
 
     test("returns the claimed item when deleting its emptied document fails", async () => {
@@ -469,19 +491,21 @@ describe("MongoDBSession with an in-memory client", () => {
       expect(messages().docs).toHaveLength(2);
       expect(texts(await session.getItems())).toEqual(["one"]);
 
-      // The next pop removes the emptied document and claims the remaining item.
+      // The leftover empty document is skipped, and the next clear removes it.
       expect(texts([await session.popItem()])).toEqual(["one"]);
+      expect(await session.popItem()).toBeUndefined();
+      await session.clearSession();
       expect(messages().docs).toEqual([]);
     });
 
-    test("still pops when removing emptied documents fails", async () => {
+    test("does not scan the history to find empty documents", async () => {
       const session = open();
       await session.addItems([user("one")]);
-      vi.spyOn(messages(), "deleteMany").mockRejectedValueOnce(
-        new Error("delete failed"),
-      );
+      const deleteMany = vi.spyOn(messages(), "deleteMany");
 
-      expect(texts([await session.popItem()])).toEqual(["one"]);
+      await session.popItem();
+
+      expect(deleteMany).not.toHaveBeenCalled();
     });
   });
 });
