@@ -171,14 +171,15 @@ export class MongoDBSession implements Session {
   }
 
   async getItems(limit?: number): Promise<AgentInputItem[]> {
+    const maxItems = normalizeLimit(limit);
     await this.#ensureIndexes();
-    if (limit !== undefined && limit <= 0) {
+    if (maxItems !== undefined && maxItems <= 0) {
       return [];
     }
 
     let generation = await this.#getGeneration();
     while (true) {
-      const items = await this.#readItems(generation, limit);
+      const items = await this.#readItems(generation, maxItems);
       // A concurrent clear deletes the documents this read was scanning, which can leave gaps
       // in the result. The generation it advances first shows that it happened.
       const currentGeneration = await this.#getGeneration();
@@ -205,7 +206,7 @@ export class MongoDBSession implements Session {
 
     // Read the newest documents and restore chronological order. Widen the window while
     // malformed documents sit among the newest ones, so the limit counts valid items.
-    let window = Math.ceil(limit);
+    let window = limit;
     while (true) {
       const docs = await this.#messages
         .find(query)
@@ -214,7 +215,7 @@ export class MongoDBSession implements Session {
         .toArray();
       const items = decodeDocuments(docs.reverse());
       if (items.length >= limit) {
-        return items.slice(items.length - Math.ceil(limit));
+        return items.slice(items.length - limit);
       }
       if (docs.length < window) {
         return items;
@@ -433,6 +434,21 @@ function resolveSessionId(sessionId: unknown): string {
     throw new UserError("MongoDBSession sessionId must be a string.");
   }
   return sessionId;
+}
+
+/**
+ * Turn a caller-supplied limit into a whole maximum item count. `undefined` and `Infinity` mean
+ * no limit. A fractional limit rounds down, since a limit is a maximum.
+ */
+function normalizeLimit(limit: unknown): number | undefined {
+  if (limit === undefined || limit === Infinity) {
+    return undefined;
+  }
+  // NaN has no safe reading, and the read loop would never finish with it.
+  if (typeof limit !== "number" || Number.isNaN(limit)) {
+    throw new UserError("MongoDBSession getItems limit must be a number.");
+  }
+  return Math.floor(limit);
 }
 
 function attributeClient(client: MongoClient): void {
