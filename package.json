@@ -44,6 +44,15 @@
     "check": "npm run typecheck && npm run lint && npm run format:check && npm test",
     "prepare": "husky"
   },
+  "lint-staged": {
+    "*.{ts,mts,mjs}": [
+      "eslint --fix",
+      "prettier --write"
+    ],
+    "*.{json,md,yml,yaml}": [
+      "prettier --write"
+    ]
+  },
   "engines": {
     "node": ">=22"
   },
