@@ -71,6 +71,13 @@ describe("MongoDBSession with an in-memory client", () => {
       },
     );
 
+    test("reads the generation and the messages from the primary", () => {
+      open("primary");
+
+      expect(sessions().options).toMatchObject({ readPreference: "primary" });
+      expect(messages().options).toMatchObject({ readPreference: "primary" });
+    });
+
     test("generates a distinct session id when none is given", async () => {
       const first = new MongoDBSession({ client: asClient(client) });
       const second = new MongoDBSession({ client: asClient(client) });
