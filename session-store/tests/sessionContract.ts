@@ -199,6 +199,28 @@ export function describeMongoDBSessionContract(
       expect(await session.getItems(-1)).toEqual([]);
     });
 
+    test("rejects a limit that is not a number before reading", async () => {
+      const session = open();
+      await session.addItems([user("one")]);
+
+      await expect(session.getItems(Number.NaN)).rejects.toThrow(
+        "limit must be a number",
+      );
+      await expect(session.getItems("2" as unknown as number)).rejects.toThrow(
+        "limit must be a number",
+      );
+    });
+
+    test("treats a fractional limit as a maximum and infinity as no limit", async () => {
+      const session = open();
+      await session.addItems([user("one"), user("two"), user("three")]);
+
+      expect(await session.getItems(0.5)).toEqual([]);
+      expect(texts(await session.getItems(2.9))).toEqual(["two", "three"]);
+      expect(texts(await session.getItems(Infinity))).toHaveLength(3);
+      expect(await session.getItems(-Infinity)).toEqual([]);
+    });
+
     test("counts only valid items when the newest documents are malformed", async () => {
       const session = open();
       await session.addItems([user("one")]);
