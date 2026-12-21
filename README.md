@@ -30,6 +30,12 @@ To let the session own its client, use `MongoDBSession.fromUri(uri, { sessionId 
 
 Requirements: Node.js 22+, `@openai/agents-core` 0.22 or 0.23, and the `mongodb` driver 6.18+ or 7. Both are peer dependencies.
 
+History appends that fit within MongoDB's 16 MiB BSON limit, with room for sequence and generation counters to grow, use one document. Larger groups require a replica set or sharded cluster so the store can publish all chunks in one transaction. If a single item is too large, pass images or files by file ID or URL instead of inline data.
+
+History reads use the primary and default to `majority` read concern, falling back to `local` if an older server has disabled majority reads. On older sharded clusters without snapshot reads, a read that repeatedly overlaps appends fails rather than returning a partial batch. With `w: 1`, a majority read may not see a write until replication catches up; set `readConcern: { level: "local" }` on the client to read acknowledged but not yet majority-committed writes. The store uses `local` in place of `available` or `linearizable`, which cannot be combined with its causal reads.
+
+When the SDK runner uses the session's compaction hook, replica sets and sharded clusters replace history in a transaction. On standalone MongoDB, the hook appends the compaction marker and retained items in one document. The runner replays from that marker, but older records remain on disk and are still returned by `getItems()`. This hook does not change `OpenAIResponsesCompactionSession`, which manages replacement separately in the supported SDK versions.
+
 ## Development
 
 ```sh

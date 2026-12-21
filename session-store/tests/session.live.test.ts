@@ -1,6 +1,16 @@
+import { Agent, Runner, UserError } from "@openai/agents-core";
+import { ScriptedModel, assistantMessage } from "@openai/agents-core/testing";
 import { randomUUID } from "node:crypto";
-import { MongoClient } from "mongodb";
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { ClientSession, Collection, MongoClient } from "mongodb";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  test,
+  vi,
+} from "vitest";
 import { MongoDBSession } from "../src/index.js";
 import {
   MESSAGES,
@@ -16,10 +26,20 @@ import {
  * and drops only that database.
  */
 const url = process.env.AGENTS_MONGODB_TEST_URL;
+const compaction = {
+  type: "compaction",
+  id: "cmp_session",
+  encrypted_content: "compacted-history",
+} as const;
+const largeGroup = () =>
+  ["one", "two", "three"].map((text) =>
+    user(text + "x".repeat(6 * 1024 * 1024)),
+  );
 
 describe.skipIf(!url)("MongoDBSession with a MongoDB server", () => {
   let client: MongoClient;
   let database: string;
+  let supportsTransactions: boolean;
   const extraClients: MongoClient[] = [];
 
   const connect = async () => {
@@ -35,6 +55,8 @@ describe.skipIf(!url)("MongoDBSession with a MongoDB server", () => {
   beforeAll(async () => {
     client = new MongoClient(url!, { serverSelectionTimeoutMS: 5_000 });
     await client.connect();
+    const hello = await client.db("admin").command({ hello: 1 });
+    supportsTransactions = Boolean(hello.setName || hello.msg === "isdbgrid");
     database = newDatabaseName();
   });
 
@@ -275,18 +297,207 @@ describe.skipIf(!url)("MongoDBSession with a MongoDB server", () => {
     );
   });
 
-  test("rejects a group over the document size limit without storing part of it", async () => {
+  test("rejects an oversized individual item without consuming a sequence number", async () => {
     const session = open("oversized");
     await session.addItems([user("seed")]);
-    const large = "x".repeat(6 * 1024 * 1024);
+    const before = await collection(SESSIONS).findOne();
 
     await expect(
-      session.addItems([user(large), user(large), user(large)]),
-    ).rejects.toThrow();
+      session.addItems([user("é".repeat(8 * 1024 * 1024))]),
+    ).rejects.toThrow(/file ID or URL/);
 
+    expect(await collection(SESSIONS).findOne()).toEqual(before);
     expect(texts(await session.getItems())).toEqual(["seed"]);
-    await session.addItems([user("next")]);
-    expect(texts(await session.getItems())).toEqual(["seed", "next"]);
+  });
+
+  test("keeps a document that fits above the chunking target as one write", async () => {
+    const session = open("near-bson-limit");
+    const item = user("x".repeat(15.5 * 1024 * 1024));
+
+    await session.addItems([item]);
+
+    expect(await collection(MESSAGES).countDocuments()).toBe(1);
+    expect(await session.getItems()).toEqual([item]);
+  });
+
+  test("rejects large standalone writes but appends a small compaction replay window", async ({
+    skip,
+  }) => {
+    skip(supportsTransactions);
+    const writer = await connect();
+    const session = open("standalone", writer);
+    const original = largeGroup();
+    for (const item of original) await session.addItems([item]);
+    const before = await collection(SESSIONS).findOne();
+    const transactions = vi.spyOn(ClientSession.prototype, "withTransaction");
+    const suffix = user("retained");
+    try {
+      await expect(session.addItems(original)).rejects.toThrow(UserError);
+      await expect(
+        session.replaceHistoryWithCompaction([compaction, ...original]),
+      ).rejects.toThrow(/require a replica set or sharded cluster/);
+      expect(await collection(SESSIONS).findOne()).toEqual(before);
+      expect(await session.getItems()).toEqual(original);
+
+      await open("standalone", writer).replaceHistoryWithCompaction([
+        compaction,
+        suffix,
+      ]);
+      expect(transactions).toHaveBeenCalledTimes(1);
+    } finally {
+      transactions.mockRestore();
+    }
+
+    expect(await session.getItems()).toEqual([...original, compaction, suffix]);
+    expect(await collection(MESSAGES).distinct("generation")).toEqual([0]);
+    const model = new ScriptedModel([[assistantMessage("answer")]]);
+    await new Runner({ tracingDisabled: true }).run(
+      new Agent({ name: "replay", model }),
+      "next",
+      { session },
+    );
+    expect(model.lastCall?.request.input).toEqual([
+      compaction,
+      suffix,
+      user("next"),
+    ]);
+  });
+
+  test("publishes an oversized append and replacement as complete ordered groups", async ({
+    skip,
+  }) => {
+    skip(!supportsTransactions);
+    const observedClient = new MongoClient(url!, {
+      monitorCommands: true,
+      readConcern: { level: "available" },
+      w: 1,
+      serverSelectionTimeoutMS: 5_000,
+    });
+    extraClients.push(observedClient);
+    const publicationConcerns: unknown[] = [];
+    observedClient.on("commandStarted", ({ commandName, command }) => {
+      if (
+        commandName === "commitTransaction" ||
+        (commandName === "findAndModify" &&
+          command.update?.$inc?._generation &&
+          command.autocommit === undefined)
+      ) {
+        publicationConcerns.push(command.writeConcern?.w);
+      }
+    });
+    const session = open("transactional", observedClient);
+    const observer = open("transactional", await connect());
+    const original = largeGroup();
+    await session.addItems(original);
+    expect(await session.getItems(2)).toEqual(original.slice(1));
+    expect(await collection(MESSAGES).countDocuments()).toBe(3);
+
+    const commit = ClientSession.prototype.commitTransaction;
+    let signalCommit!: () => void;
+    const committing = new Promise<void>((resolve) => {
+      signalCommit = resolve;
+    });
+    let releaseCommit!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseCommit = resolve;
+    });
+    const commitGate = vi
+      .spyOn(ClientSession.prototype, "commitTransaction")
+      .mockImplementationOnce(async function (this: ClientSession) {
+        signalCommit();
+        await released;
+        await commit.call(this);
+      });
+
+    const replacement = [compaction, ...original];
+    const replacing = session.replaceHistoryWithCompaction(replacement);
+    try {
+      await Promise.race([committing, replacing]);
+      expect(await observer.getItems()).toEqual(original);
+    } finally {
+      releaseCommit();
+      try {
+        await replacing;
+      } finally {
+        commitGate.mockRestore();
+      }
+    }
+
+    expect(await observer.getItems()).toEqual(replacement);
+    expect(await collection(MESSAGES).distinct("generation")).toEqual([1]);
+    expect(await observer.popItem()).toEqual(original[2]);
+    await session.clearSession();
+    expect(await observer.getItems()).toEqual([]);
+    expect(publicationConcerns).toEqual(["majority", "majority", "majority"]);
+  });
+
+  test("keeps the previous history if a later replacement chunk is rejected", async ({
+    skip,
+  }) => {
+    skip(!supportsTransactions);
+    const session = open("aborted");
+    await session.addItems([user("seed")]);
+    const before = await collection(SESSIONS).findOne();
+    await client.db(database).command({
+      collMod: MESSAGES,
+      validator: { seq: { $lt: 3 } },
+    });
+
+    await expect(
+      session.replaceHistoryWithCompaction([compaction, ...largeGroup()]),
+    ).rejects.toMatchObject({ code: 121 });
+    expect(await collection(SESSIONS).findOne()).toEqual(before);
+    expect(await collection(MESSAGES).countDocuments()).toBe(1);
+    expect(texts(await session.getItems())).toEqual(["seed"]);
+  });
+
+  test.each(["majority", undefined] as const)(
+    "keeps majority reads when the caller's read concern is %s",
+    async (level) => {
+      const monitored = new MongoClient(url!, {
+        monitorCommands: true,
+        ...(level ? { readConcern: { level } } : {}),
+        serverSelectionTimeoutMS: 5_000,
+      });
+      extraClients.push(monitored);
+      const concerns: unknown[] = [];
+      monitored.on("commandStarted", ({ commandName, command }) => {
+        if (commandName === "find") concerns.push(command.readConcern?.level);
+      });
+      const session = open("majority", monitored);
+
+      await session.addItems([user("stored")]);
+      expect(texts(await session.getItems())).toEqual(["stored"]);
+      expect(concerns).toEqual(["majority", "majority", "majority"]);
+    },
+  );
+
+  test("finishes a scan that races an append on either topology", async () => {
+    const reader = open("read-race");
+    const writer = open("read-race", await connect());
+    await reader.addItems([user("existing")]);
+    const findOne = Collection.prototype.findOne;
+    const race = vi
+      .spyOn(Collection.prototype, "findOne")
+      .mockImplementationOnce(async function (
+        this: Collection,
+        filter,
+        options,
+      ) {
+        const position = await findOne.call(this, filter, options);
+        await writer.addItems([user("call"), user("result")]);
+        return position;
+      });
+
+    try {
+      expect(texts(await reader.getItems())).toEqual([
+        "existing",
+        "call",
+        "result",
+      ]);
+    } finally {
+      race.mockRestore();
+    }
   });
 
   test("returns plain items when the client decodes BSON without promotion", async () => {

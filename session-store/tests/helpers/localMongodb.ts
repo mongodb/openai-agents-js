@@ -104,13 +104,13 @@ export class FakeCollection {
     return Object.keys(keys).join("_");
   }
 
-  async findOne(filter: Doc): Promise<Doc | null> {
+  async findOne(filter: Doc, _options?: Doc): Promise<Doc | null> {
     await tick();
     const doc = this.docs.find((candidate) => matches(candidate, filter));
     return doc ? structuredClone(doc) : null;
   }
 
-  find(filter: Doc): FakeCursor {
+  find(filter: Doc, _options?: Doc): FakeCursor {
     return new FakeCursor(this, filter);
   }
 
@@ -215,6 +215,7 @@ export class FakeMongoClient {
   readonly metadataCalls: Doc[] = [];
   readonly commands: Doc[] = [];
   pingError: Error | undefined;
+  transactionError: Error | undefined;
   closeCalls = 0;
 
   constructor(
@@ -235,6 +236,18 @@ export class FakeMongoClient {
 
   appendMetadata(info: Doc): void {
     this.metadataCalls.push(info);
+  }
+
+  async withSession<T>(
+    _options: { causalConsistency: boolean },
+    operation: (session: object) => Promise<T>,
+  ): Promise<T> {
+    return operation({
+      withTransaction: async (read: () => Promise<T>) => {
+        if (this.transactionError) throw this.transactionError;
+        return read();
+      },
+    });
   }
 
   async close(): Promise<void> {
