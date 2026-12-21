@@ -36,6 +36,8 @@ History reads use the primary and default to `majority` read concern, falling ba
 
 When the SDK runner uses the session's compaction hook, replica sets and sharded clusters replace history in a transaction. On standalone MongoDB, the hook appends the compaction marker and retained items in one document. The runner replays from that marker, but older records remain on disk and are still returned by `getItems()`. This hook does not change `OpenAIResponsesCompactionSession`, which manages replacement separately in the supported SDK versions.
 
+**Warning:** On standalone MongoDB, avoid `OpenAIResponsesCompactionSession` for sessions that may exceed 16 MB; a failed replacement cannot be rolled back. In `@openai/agents-openai` 0.23.2, that wrapper clears history before re-adding its replacement and does not call this store's compaction hook.
+
 ## Development
 
 ```sh

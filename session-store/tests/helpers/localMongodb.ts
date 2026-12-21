@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 
 /**
@@ -203,17 +204,21 @@ export class FakeDb {
     if (this.client.pingError) {
       throw this.client.pingError;
     }
+    if (command.hello || command.isMaster) {
+      return structuredClone(this.client.hello);
+    }
     return { ok: 1 };
   }
 }
 
-export class FakeMongoClient {
+export class FakeMongoClient extends EventEmitter {
   /** Every client constructed through `new`, including by `MongoDBSession.fromUri()`. */
   static instances: FakeMongoClient[] = [];
 
   readonly databases = new Map<string, FakeDb>();
   readonly metadataCalls: Doc[] = [];
   readonly commands: Doc[] = [];
+  hello: Doc = { setName: "fake" };
   pingError: Error | undefined;
   transactionError: Error | undefined;
   closeCalls = 0;
@@ -222,6 +227,7 @@ export class FakeMongoClient {
     readonly uri?: string,
     readonly options: Doc = {},
   ) {
+    super();
     FakeMongoClient.instances.push(this);
   }
 
@@ -239,10 +245,14 @@ export class FakeMongoClient {
   }
 
   async withSession<T>(
-    _options: { causalConsistency: boolean },
-    operation: (session: object) => Promise<T>,
+    optionsOrOperation:
+      { causalConsistency: boolean } | ((session: object) => Promise<T>),
+    operation?: (session: object) => Promise<T>,
   ): Promise<T> {
-    return operation({
+    const run =
+      typeof optionsOrOperation === "function" ? optionsOrOperation : operation;
+    if (!run) throw new Error("withSession requires an operation.");
+    return run({
       withTransaction: async (read: () => Promise<T>) => {
         if (this.transactionError) throw this.transactionError;
         return read();

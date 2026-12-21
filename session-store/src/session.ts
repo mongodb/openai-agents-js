@@ -94,7 +94,10 @@ export type MongoDBSessionFromUriOptions = Omit<
 const initializedNamespaces = new WeakMap<MongoClient, Set<string>>();
 /** Clients that already carry this library's handshake metadata. */
 const attributedClients = new WeakSet<MongoClient>();
-const clientsWithoutTransactions = new WeakSet<MongoClient>();
+const clientTopologies = new WeakMap<
+  MongoClient,
+  Promise<{ transactions: boolean; sharded: boolean }>
+>();
 
 /**
  * MongoDB implementation of {@link Session}.
@@ -255,9 +258,7 @@ export class MongoDBSession implements Session {
         if (
           !(error instanceof MongoServerError) ||
           error.code !== 72 ||
-          !error.message.includes(
-            "readConcern level 'snapshot' is not supported in sharded clusters when enableMajorityReadConcern=false",
-          )
+          !(await this.#getTopology()).sharded
         ) {
           throw error;
         }
@@ -330,7 +331,9 @@ export class MongoDBSession implements Session {
   async replaceHistoryWithCompaction(items: AgentInputItem[]): Promise<void> {
     this.#assertOpen();
     if (items[0]?.type !== "compaction") {
-      return;
+      throw new UserError(
+        "Compaction history must start with a compaction marker.",
+      );
     }
 
     if (
@@ -364,44 +367,50 @@ export class MongoDBSession implements Session {
     readConcern: "local" | "snapshot" = "local",
     causalSession?: ClientSession,
   ): Promise<T | undefined> {
-    if (clientsWithoutTransactions.has(this.#client)) {
+    if (!(await this.#getTopology()).transactions) {
       return undefined;
     }
-    try {
-      const run = (session: ClientSession) =>
-        session.withTransaction(() => operation(session), {
-          readPreference: "primary",
-          readConcern: { level: readConcern },
-          // A replacement must survive failover before cleanup can delete older generations.
-          writeConcern: { ...this.#sessions.writeConcern, w: "majority" },
+    const run = (session: ClientSession) =>
+      session.withTransaction(() => operation(session), {
+        readPreference: "primary",
+        readConcern: { level: readConcern },
+        // A replacement must survive failover before cleanup can delete older generations.
+        writeConcern: { ...this.#sessions.writeConcern, w: "majority" },
+      });
+    return causalSession ? run(causalSession) : this.#client.withSession(run);
+  }
+
+  #getTopology(): Promise<{ transactions: boolean; sharded: boolean }> {
+    let topology = clientTopologies.get(this.#client);
+    if (!topology) {
+      const client = this.#client;
+      topology = (async () => {
+        const admin = client.db("admin");
+        let hello: Document;
+        try {
+          hello = await admin.command(
+            { hello: 1 },
+            { readPreference: "primary" },
+          );
+        } catch (error) {
+          if (!(error instanceof MongoServerError) || error.code !== 59) {
+            throw error;
+          }
+          hello = await admin.command(
+            { isMaster: 1 },
+            { readPreference: "primary" },
+          );
+        }
+        client.once("serverDescriptionChanged", () => {
+          clientTopologies.delete(client);
         });
-      return await (causalSession
-        ? run(causalSession)
-        : this.#client.withSession(run));
-    } catch (error) {
-      // Some driver versions wrap the standalone error as a retryable-writes error.
-      const serverError =
-        error instanceof MongoServerError &&
-        error.originalError instanceof MongoServerError
-          ? error.originalError
-          : error;
-      if (
-        !(serverError instanceof MongoServerError) ||
-        Number(serverError.code) !== 20 ||
-        !serverError.message.includes(
-          "Transaction numbers are only allowed on a replica set member or mongos",
-        )
-      ) {
-        throw error;
-      }
-      if (!clientsWithoutTransactions.has(this.#client)) {
-        clientsWithoutTransactions.add(this.#client);
-        this.#client.once("serverDescriptionChanged", () => {
-          clientsWithoutTransactions.delete(this.#client);
-        });
-      }
-      return undefined;
+        const sharded = hello.msg === "isdbgrid";
+        return { transactions: Boolean(hello.setName) || sharded, sharded };
+      })();
+      clientTopologies.set(client, topology);
+      void topology.catch(() => clientTopologies.delete(client));
     }
+    return topology;
   }
 
   async #writeChunks(

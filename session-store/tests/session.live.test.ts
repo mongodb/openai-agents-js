@@ -73,6 +73,7 @@ describe.skipIf(!url)("MongoDBSession with a MongoDB server", () => {
   describeMongoDBSessionContract({
     client: () => client,
     database: () => database,
+    supportsTransactions: () => supportsTransactions,
   });
 
   test("reads history from the primary on a client that prefers secondaries", async () => {
@@ -343,7 +344,7 @@ describe.skipIf(!url)("MongoDBSession with a MongoDB server", () => {
         compaction,
         suffix,
       ]);
-      expect(transactions).toHaveBeenCalledTimes(1);
+      expect(transactions).not.toHaveBeenCalled();
     } finally {
       transactions.mockRestore();
     }
