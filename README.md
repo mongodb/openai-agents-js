@@ -28,6 +28,12 @@ To let the session own its client, use `MongoDBSession.fromUri(uri, { sessionId 
 | `sessionsCollection` | `agent_sessions` |
 | `messagesCollection` | `agent_messages` |
 
+Database and collection options are trusted deployment configuration. Never populate them
+from end-user, model, or other request input; an alternate namespace intentionally directs
+all session reads and writes there. Use a database principal restricted to the configured
+session database and collections. The session store rejects non-string, reserved, system,
+and colliding namespace values before accessing the client.
+
 Requirements: Node.js 22+, `@openai/agents-core` 0.22 or 0.23, and the `mongodb` driver 6.18+ or 7. Both are peer dependencies.
 
 History appends that fit within MongoDB's 16 MiB BSON limit, with room for sequence and generation counters to grow, use one document. Larger groups require a replica set or sharded cluster so the store can publish all chunks in one transaction. If a single item is too large, pass images or files by file ID or URL instead of inline data.

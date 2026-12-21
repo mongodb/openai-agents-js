@@ -17,6 +17,7 @@ import { VERSION } from "./version.js";
 const DEFAULT_DATABASE = "agents";
 const DEFAULT_SESSIONS_COLLECTION = "agent_sessions";
 const DEFAULT_MESSAGES_COLLECTION = "agent_messages";
+const RESERVED_DATABASES = new Set(["admin", "config", "local"]);
 const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
 const TARGET_CHUNK_BYTES = 8 * 1024 * 1024;
 const LOCAL_READ_CONCERN = { level: "local" } as const;
@@ -121,11 +122,8 @@ export class MongoDBSession implements Session {
   constructor(options: MongoDBSessionOptions) {
     const sessionId = resolveSessionId(options.sessionId);
     const client = options.client;
-    const database = options.database ?? DEFAULT_DATABASE;
-    const sessionsCollection =
-      options.sessionsCollection ?? DEFAULT_SESSIONS_COLLECTION;
-    const messagesCollection =
-      options.messagesCollection ?? DEFAULT_MESSAGES_COLLECTION;
+    const { database, sessionsCollection, messagesCollection } =
+      resolveNamespace(options);
 
     this.sessionId = sessionId;
     this.#client = client;
@@ -168,6 +166,7 @@ export class MongoDBSession implements Session {
     const { clientOptions, ...sessionOptions } = options;
     // Validate before opening a client that nothing would close.
     const sessionId = resolveSessionId(sessionOptions.sessionId);
+    resolveNamespace(sessionOptions);
     const client = new MongoClient(uri, {
       driverInfo: DRIVER_INFO,
       ...clientOptions,
@@ -189,25 +188,29 @@ export class MongoDBSession implements Session {
   }
 
   async getItems(limit?: number): Promise<AgentInputItem[]> {
-    const maxItems = normalizeLimit(limit);
-    await this.#ensureIndexes();
-    if (maxItems !== undefined && maxItems <= 0) {
-      return [];
-    }
+    try {
+      const maxItems = normalizeLimit(limit);
+      await this.#ensureIndexes();
+      if (maxItems !== undefined && maxItems <= 0) {
+        return [];
+      }
 
-    return this.#client.withSession(
-      { causalConsistency: true },
-      async (session) => {
-        try {
-          return await this.#readHistory(maxItems, session);
-        } catch (error) {
-          if (!this.#canFallbackToLocal(error)) {
-            throw error;
+      return this.#client.withSession(
+        { causalConsistency: true },
+        async (session) => {
+          try {
+            return await this.#readHistory(maxItems, session);
+          } catch (error) {
+            if (!this.#canFallbackToLocal(error)) {
+              throw error;
+            }
+            return this.#readHistory(maxItems, session, LOCAL_READ_CONCERN);
           }
-          return this.#readHistory(maxItems, session, LOCAL_READ_CONCERN);
-        }
-      },
-    );
+        },
+      );
+    } catch (error) {
+      throw sanitizeSessionError(error, this.sessionId);
+    }
   }
 
   async #readHistory(
@@ -307,20 +310,24 @@ export class MongoDBSession implements Session {
   }
 
   async addItems(items: AgentInputItem[]): Promise<void> {
-    this.#assertOpen();
-    if (items.length === 0) {
-      return;
-    }
-    const chunks = chunkItems(items.map(serializeItem), this.sessionId);
-    await this.#ensureIndexes();
-    if (chunks.length === 1) {
-      await this.#writeChunks(chunks, "append");
-    } else if (
-      (await this.#tryTransaction((session) =>
-        this.#writeChunks(chunks, "append", session),
-      )) === undefined
-    ) {
-      throw new UserError(TRANSACTIONS_REQUIRED);
+    try {
+      this.#assertOpen();
+      if (items.length === 0) {
+        return;
+      }
+      const chunks = chunkItems(items.map(serializeItem), this.sessionId);
+      await this.#ensureIndexes();
+      if (chunks.length === 1) {
+        await this.#writeChunks(chunks, "append");
+      } else if (
+        (await this.#tryTransaction((session) =>
+          this.#writeChunks(chunks, "append", session),
+        )) === undefined
+      ) {
+        throw new UserError(TRANSACTIONS_REQUIRED);
+      }
+    } catch (error) {
+      throw sanitizeSessionError(error, this.sessionId);
     }
   }
 
@@ -329,37 +336,41 @@ export class MongoDBSession implements Session {
    * Standalone servers append the replay window instead of retiring the existing records.
    */
   async replaceHistoryWithCompaction(items: AgentInputItem[]): Promise<void> {
-    this.#assertOpen();
-    if (items[0]?.type !== "compaction") {
-      throw new UserError(
-        "Compaction history must start with a compaction marker.",
-      );
-    }
-
-    if (
-      items.some(
-        (item) =>
-          item?.type === "compaction" &&
-          !protocol.CompactionItem.safeParse(item).success,
-      )
-    ) {
-      throw new UserError(
-        "Invalid compaction marker; check its ID and encrypted_content.",
-      );
-    }
-    const chunks = chunkItems(items.map(serializeItem), this.sessionId);
-    await this.#ensureIndexes();
-    const generation = await this.#tryTransaction((session) =>
-      this.#writeChunks(chunks, "replace", session),
-    );
-    if (generation === undefined) {
-      if (chunks.length > 1) {
-        throw new UserError(TRANSACTIONS_REQUIRED);
+    try {
+      this.#assertOpen();
+      if (items[0]?.type !== "compaction") {
+        throw new UserError(
+          "Compaction history must start with a compaction marker.",
+        );
       }
-      await this.#writeChunks(chunks, "append");
-      return;
+
+      if (
+        items.some(
+          (item) =>
+            item?.type === "compaction" &&
+            !protocol.CompactionItem.safeParse(item).success,
+        )
+      ) {
+        throw new UserError(
+          "Invalid compaction marker; check its ID and encrypted_content.",
+        );
+      }
+      const chunks = chunkItems(items.map(serializeItem), this.sessionId);
+      await this.#ensureIndexes();
+      const generation = await this.#tryTransaction((session) =>
+        this.#writeChunks(chunks, "replace", session),
+      );
+      if (generation === undefined) {
+        if (chunks.length > 1) {
+          throw new UserError(TRANSACTIONS_REQUIRED);
+        }
+        await this.#writeChunks(chunks, "append");
+        return;
+      }
+      await this.#deleteOlderGenerations(generation);
+    } catch (error) {
+      throw sanitizeSessionError(error, this.sessionId);
     }
-    await this.#deleteOlderGenerations(generation);
   }
 
   async #tryTransaction<T>(
@@ -454,10 +465,14 @@ export class MongoDBSession implements Session {
   }
 
   async popItem(): Promise<AgentInputItem | undefined> {
-    await this.#ensureIndexes();
-    return this.#client.withSession({ causalConsistency: true }, (session) =>
-      this.#popItem(session),
-    );
+    try {
+      await this.#ensureIndexes();
+      return this.#client.withSession({ causalConsistency: true }, (session) =>
+        this.#popItem(session),
+      );
+    } catch (error) {
+      throw sanitizeSessionError(error, this.sessionId);
+    }
   }
 
   async #popItem(session: ClientSession): Promise<AgentInputItem | undefined> {
@@ -512,28 +527,32 @@ export class MongoDBSession implements Session {
   }
 
   async clearSession(): Promise<void> {
-    await this.#ensureIndexes();
-    const now = new Date();
+    try {
+      await this.#ensureIndexes();
+      const now = new Date();
 
-    // Advancing the generation hides every stored item in one single-document update.
-    const session = await this.#sessions.findOneAndUpdate(
-      { session_id: this.sessionId },
-      {
-        $setOnInsert: {
-          session_id: this.sessionId,
-          created_at: now,
-          _seq: 0,
+      // Advancing the generation hides every stored item in one single-document update.
+      const session = await this.#sessions.findOneAndUpdate(
+        { session_id: this.sessionId },
+        {
+          $setOnInsert: {
+            session_id: this.sessionId,
+            created_at: now,
+            _seq: 0,
+          },
+          $set: { updated_at: now },
+          $inc: { _generation: 1 },
         },
-        $set: { updated_at: now },
-        $inc: { _generation: 1 },
-      },
-      {
-        upsert: true,
-        returnDocument: "after",
-        writeConcern: { ...this.#sessions.writeConcern, w: "majority" },
-      },
-    );
-    await this.#deleteOlderGenerations(integerOr(session?._generation, 1));
+        {
+          upsert: true,
+          returnDocument: "after",
+          writeConcern: { ...this.#sessions.writeConcern, w: "majority" },
+        },
+      );
+      await this.#deleteOlderGenerations(integerOr(session?._generation, 1));
+    } catch (error) {
+      throw sanitizeSessionError(error, this.sessionId);
+    }
   }
 
   async #deleteOlderGenerations(generation: number): Promise<void> {
@@ -655,6 +674,119 @@ function resolveSessionId(sessionId: unknown): string {
     throw new UserError("MongoDBSession sessionId must be a string.");
   }
   return sessionId;
+}
+
+function sanitizeSessionError(error: unknown, sessionId: string): unknown {
+  if (!sessionId || !containsValue(error, sessionId, new Set())) {
+    return error;
+  }
+  if (error instanceof MongoServerError) {
+    return new MongoServerError({
+      message: "MongoDB session operation failed; details were redacted.",
+      code: error.code,
+      codeName: error.codeName,
+      errorLabels: [...error.errorLabels],
+    });
+  }
+  return new Error("MongoDB session operation failed; details were redacted.");
+}
+
+function containsValue(
+  value: unknown,
+  needle: string,
+  visited: Set<object>,
+): boolean {
+  if (typeof value === "string") {
+    return value.includes(needle);
+  }
+  if (value === null || typeof value !== "object" || visited.has(value)) {
+    return false;
+  }
+  visited.add(value);
+  for (const child of Reflect.ownKeys(value)) {
+    try {
+      if (containsValue(Reflect.get(value, child), needle, visited)) {
+        return true;
+      }
+    } catch {
+      // Accessor-backed error properties are not safe to inspect.
+    }
+  }
+  return false;
+}
+
+function resolveDatabaseName(database: unknown): string {
+  const name = resolveNamespaceOption("database", database, DEFAULT_DATABASE);
+  if (
+    /[/\\."$\0 ]/.test(name) ||
+    Buffer.byteLength(name, "utf8") > 63 ||
+    RESERVED_DATABASES.has(name.toLowerCase())
+  ) {
+    throw new UserError(
+      "MongoDBSession database must be a non-reserved MongoDB database name.",
+    );
+  }
+  return name;
+}
+
+function resolveNamespace(options: {
+  database?: unknown;
+  sessionsCollection?: unknown;
+  messagesCollection?: unknown;
+}): {
+  database: string;
+  sessionsCollection: string;
+  messagesCollection: string;
+} {
+  const database = resolveDatabaseName(options.database);
+  const sessionsCollection = resolveCollectionName(
+    "sessionsCollection",
+    options.sessionsCollection,
+    DEFAULT_SESSIONS_COLLECTION,
+  );
+  const messagesCollection = resolveCollectionName(
+    "messagesCollection",
+    options.messagesCollection,
+    DEFAULT_MESSAGES_COLLECTION,
+  );
+  if (sessionsCollection === messagesCollection) {
+    throw new UserError(
+      "MongoDBSession sessionsCollection and messagesCollection must be different.",
+    );
+  }
+  return { database, sessionsCollection, messagesCollection };
+}
+
+function resolveCollectionName(
+  option: "sessionsCollection" | "messagesCollection",
+  collection: unknown,
+  fallback: string,
+): string {
+  const name = resolveNamespaceOption(option, collection, fallback);
+  if (
+    name.includes("\0") ||
+    name.includes("$") ||
+    name.toLowerCase().startsWith("system.")
+  ) {
+    throw new UserError(
+      `MongoDBSession ${option} must be a non-system MongoDB collection name.`,
+    );
+  }
+  return name;
+}
+
+function resolveNamespaceOption(
+  option: "database" | "sessionsCollection" | "messagesCollection",
+  value: unknown,
+  fallback: string,
+): string {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value !== "string" || value.length === 0) {
+    throw new UserError(`MongoDBSession ${option} must be a non-empty string.`);
+  }
+  return value;
 }
 
 /**
