@@ -1,3 +1,5 @@
+import type { AgentInputItem } from "@openai/agents-core";
+import { MongoServerError } from "mongodb";
 import type { MongoClient } from "mongodb";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { MongoDBSession } from "../src/index.js";
@@ -13,9 +15,10 @@ import {
 } from "./sessionContract.js";
 
 // `MongoDBSession.fromUri()` constructs the driver's client, so the driver is replaced here.
-vi.mock("mongodb", async () => {
+vi.mock("mongodb", async (importOriginal) => {
   const { FakeMongoClient } = await import("./helpers/localMongodb.js");
-  return { MongoClient: FakeMongoClient };
+  const driver = await importOriginal<typeof import("mongodb")>();
+  return { ...driver, MongoClient: FakeMongoClient };
 });
 
 const DATABASE = "agents_test";
@@ -53,6 +56,7 @@ describe("MongoDBSession with an in-memory client", () => {
   describeMongoDBSessionContract({
     client: () => asClient(client),
     database: () => DATABASE,
+    supportsTransactions: () => true,
   });
 
   describe("construction", () => {
@@ -383,7 +387,204 @@ describe("MongoDBSession with an in-memory client", () => {
     });
   });
 
+  test("does not replace history with an invalid compaction marker", async () => {
+    const session = open();
+    await session.addItems([user("existing")]);
+    const marker = {
+      type: "compaction",
+      id: "cmp_invalid",
+    } as AgentInputItem;
+
+    await expect(
+      session.replaceHistoryWithCompaction([marker]),
+    ).rejects.toThrow(/encrypted_content/);
+    expect(texts(await session.getItems())).toEqual(["existing"]);
+  });
+
+  describe("compaction topology and validation", () => {
+    const marker = {
+      type: "compaction",
+      id: "cmp_topology",
+      encrypted_content: "compacted-history",
+    } as const;
+
+    test.each([{ items: [] }, { items: [user("not a marker")] }])(
+      "rejects a replacement without a leading compaction marker: $items",
+      async ({ items }) => {
+        const session = open();
+        await session.addItems([user("existing")]);
+
+        await expect(
+          session.replaceHistoryWithCompaction(items),
+        ).rejects.toThrow(/must start with a compaction marker/);
+        expect(texts(await session.getItems())).toEqual(["existing"]);
+      },
+    );
+
+    test.each([
+      { hello: {}, transactions: false },
+      { hello: { setName: "replica" }, transactions: true },
+      { hello: { msg: "isdbgrid" }, transactions: true },
+    ])(
+      "uses cached topology capabilities from $hello",
+      async ({ hello, transactions }) => {
+        client.hello = hello;
+        const command = vi.spyOn(client.db("admin"), "command");
+        const session = open();
+        await session.addItems([user("existing")]);
+        if (!transactions) {
+          client.transactionError = new MongoServerError({
+            code: 20,
+            message: "A differently worded transaction error",
+          });
+        }
+
+        await session.replaceHistoryWithCompaction([marker, user("first")]);
+        await open().replaceHistoryWithCompaction([marker, user("second")]);
+
+        expect(await session.getItems()).toEqual(
+          transactions
+            ? [marker, user("second")]
+            : [user("existing"), marker, user("first"), marker, user("second")],
+        );
+        expect(command).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    test("redetects capabilities after a server description change", async () => {
+      client.hello = {};
+      const session = open();
+      await session.addItems([user("existing")]);
+      await session.replaceHistoryWithCompaction([marker, user("first")]);
+
+      client.hello = { setName: "replica" };
+      client.emit("serverDescriptionChanged");
+      await session.replaceHistoryWithCompaction([marker, user("second")]);
+
+      expect(await session.getItems()).toEqual([marker, user("second")]);
+    });
+
+    test("does not cache a failed topology lookup", async () => {
+      const session = open();
+      await session.addItems([user("existing")]);
+      vi.spyOn(client.db("admin"), "command").mockRejectedValueOnce(
+        new Error("connection interrupted"),
+      );
+
+      await expect(
+        session.replaceHistoryWithCompaction([marker]),
+      ).rejects.toThrow("connection interrupted");
+      expect(texts(await session.getItems())).toEqual(["existing"]);
+      await session.replaceHistoryWithCompaction([marker]);
+      expect(await session.getItems()).toEqual([marker]);
+    });
+
+    test("detects older servers through the legacy hello command", async () => {
+      const session = open();
+      await session.addItems([user("existing")]);
+      const command = vi
+        .spyOn(client.db("admin"), "command")
+        .mockRejectedValueOnce(
+          new MongoServerError({ code: 59, message: "Unknown command" }),
+        );
+
+      await session.replaceHistoryWithCompaction([marker]);
+
+      expect(await session.getItems()).toEqual([marker]);
+      expect(command).toHaveBeenLastCalledWith(
+        { isMaster: 1 },
+        { readPreference: "primary" },
+      );
+    });
+  });
+
   describe("getItems races", () => {
+    test("can read history when an older server has disabled majority reads", async () => {
+      const session = open();
+      await session.addItems([user("existing")]);
+      const majorityDisabled = new MongoServerError({
+        code: 148,
+        message: "Majority read concern is not enabled",
+      });
+      const findMessages = messages().find.bind(messages());
+      vi.spyOn(messages(), "find").mockImplementation((filter, options) => {
+        if (options?.readConcern?.level !== "local") throw majorityDisabled;
+        return findMessages(filter);
+      });
+
+      expect(texts(await session.getItems())).toEqual(["existing"]);
+      vi.spyOn(sessions(), "findOne").mockRejectedValueOnce(majorityDisabled);
+      expect(texts([await session.popItem()])).toEqual(["existing"]);
+    });
+
+    test.each([true, false])(
+      "does not replay a partial group with snapshot support %s",
+      async (snapshotSupported) => {
+        if (!snapshotSupported) {
+          client.hello = { msg: "isdbgrid" };
+          client.transactionError = new MongoServerError({
+            code: 72,
+            message:
+              "Snapshot reads unavailable, with different server wording",
+          });
+        }
+        const session = open();
+        await session.addItems([user("existing")]);
+        const collection = messages();
+        const find = collection.find.bind(collection);
+        vi.spyOn(collection, "find")
+          .mockImplementationOnce((filter) => {
+            sessions().docs[0]._seq = 3;
+            collection.docs.push({
+              session_id: session.sessionId,
+              generation: 0,
+              seq: 2,
+              message_data: [JSON.stringify(user("result"))],
+            });
+            return find(filter);
+          })
+          .mockImplementationOnce((filter) => {
+            collection.docs.push({
+              session_id: session.sessionId,
+              generation: 0,
+              seq: 1,
+              message_data: [JSON.stringify(user("call"))],
+            });
+            return find(filter);
+          });
+        expect(texts(await session.getItems())).toEqual([
+          "existing",
+          "call",
+          "result",
+        ]);
+      },
+    );
+
+    test("reads a message that survived a sequence reservation rollback", async () => {
+      const session = open();
+      await session.addItems([user("survivor")]);
+      sessions().docs[0]._seq = 0;
+      expect(texts(await session.getItems())).toEqual(["survivor"]);
+      expect(texts([await session.popItem()])).toEqual(["survivor"]);
+    });
+
+    test("does not hide invalid transaction options on a replica set", async () => {
+      const session = open();
+      await session.addItems([user("existing")]);
+      const error = new MongoServerError({
+        code: 72,
+        message: "Invalid options unrelated to sharded snapshot support",
+      });
+      client.transactionError = error;
+      const find = messages().find.bind(messages());
+      vi.spyOn(messages(), "find").mockImplementationOnce((filter) => {
+        sessions().docs[0]._seq += 1;
+        return find(filter);
+      });
+
+      await expect(session.getItems()).rejects.toBe(error);
+    });
+
     test("does not return a partly deleted history while it is being cleared", async () => {
       const session = open();
       await session.addItems([user("one")]);
@@ -463,7 +664,7 @@ describe("MongoDBSession with an in-memory client", () => {
       expect(texts(await session.getItems())).toEqual(["new"]);
     });
 
-    test("pops nothing from a history cleared after its generation was read", async () => {
+    test("claims from the current generation when cleanup wins before the claim", async () => {
       const session = open();
       await session.addItems([user("old")]);
       const generationRead = gate();
@@ -482,8 +683,8 @@ describe("MongoDBSession with an in-memory client", () => {
       await session.addItems([user("new")]);
       allowClaim.release();
 
-      expect(await popping).toBeUndefined();
-      expect(texts(await session.getItems())).toEqual(["new"]);
+      expect(texts([await popping])).toEqual(["new"]);
+      expect(await session.getItems()).toEqual([]);
     });
 
     test("returns the claimed item when deleting its emptied document fails", async () => {

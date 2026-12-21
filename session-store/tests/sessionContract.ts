@@ -2,7 +2,7 @@ import { Agent, Runner } from "@openai/agents-core";
 import type { AgentInputItem } from "@openai/agents-core";
 import { ScriptedModel, assistantMessage } from "@openai/agents-core/testing";
 import type { MongoClient } from "mongodb";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { MongoDBSession } from "../src/index.js";
 
 export type SessionContractHarness = {
@@ -10,6 +10,7 @@ export type SessionContractHarness = {
   client: () => MongoClient;
   /** A database that holds only the current test's data. */
   database: () => string;
+  supportsTransactions: () => boolean;
 };
 
 export const SESSIONS = "agent_sessions";
@@ -433,6 +434,32 @@ export function describeMongoDBSessionContract(
   });
 
   describe("with the runner", () => {
+    test("persists compaction emitted by the model through the session hook", async () => {
+      const session = open("runner-compaction");
+      const marker = {
+        type: "compaction",
+        id: "cmp_runner",
+        encrypted_content: "compacted-history",
+      } as const;
+      const answer = assistantMessage("answer");
+      const model = new ScriptedModel([[marker, answer]]);
+      const replace = vi.spyOn(session, "replaceHistoryWithCompaction");
+      await session.addItems([user("old")]);
+
+      await new Runner({ tracingDisabled: true }).run(
+        new Agent({ name: "compaction", model }),
+        "next",
+        { session },
+      );
+
+      expect(replace).toHaveBeenCalledWith([marker, answer]);
+      expect(await session.getItems()).toEqual(
+        harness.supportsTransactions()
+          ? [marker, answer]
+          : [user("old"), marker, answer],
+      );
+    });
+
     test("supplies earlier turns to the model and stores new ones", async () => {
       const model = new ScriptedModel([
         [assistantMessage("San Francisco")],

@@ -1,19 +1,27 @@
-import { UserError } from "@openai/agents-core";
+import { Buffer } from "node:buffer";
+import { UserError, protocol } from "@openai/agents-core";
 import type { AgentInputItem, Session } from "@openai/agents-core";
 import { randomUUID } from "node:crypto";
-import { MongoClient } from "mongodb";
+import { BSON, MongoClient, MongoServerError } from "mongodb";
 import type {
+  ClientSession,
   Collection,
   CollectionOptions,
   Document,
   Filter,
   MongoClientOptions,
+  ReadConcernLike,
 } from "mongodb";
 import { VERSION } from "./version.js";
 
 const DEFAULT_DATABASE = "agents";
 const DEFAULT_SESSIONS_COLLECTION = "agent_sessions";
 const DEFAULT_MESSAGES_COLLECTION = "agent_messages";
+const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
+const TARGET_CHUNK_BYTES = 8 * 1024 * 1024;
+const LOCAL_READ_CONCERN = { level: "local" } as const;
+const TRANSACTIONS_REQUIRED =
+  "MongoDB session writes exceeding one document require a replica set or sharded cluster. Use file IDs or URLs instead of inline data to reduce the size.";
 
 /**
  * Identifies this library in the MongoDB handshake. The name matches the Python SDK's
@@ -86,16 +94,17 @@ export type MongoDBSessionFromUriOptions = Omit<
 const initializedNamespaces = new WeakMap<MongoClient, Set<string>>();
 /** Clients that already carry this library's handshake metadata. */
 const attributedClients = new WeakSet<MongoClient>();
+const clientTopologies = new WeakMap<
+  MongoClient,
+  Promise<{ transactions: boolean; sharded: boolean }>
+>();
 
 /**
  * MongoDB implementation of {@link Session}.
  *
- * The stored layout matches the Python SDK's `MongoDBSession`. Each `addItems()` call stores one
- * document in the messages collection, so a group of items becomes visible together or not at
- * all without requiring transactions. Each group must therefore fit in MongoDB's 16 MB document
- * limit. A document per session in the sessions collection holds timestamps, the sequence
- * counter that orders groups across writers and processes, and the history generation that
- * `clearSession()` advances.
+ * The stored layout matches the Python SDK's `MongoDBSession`. Small appends use one document;
+ * larger groups are published together in a transaction. The session document holds the
+ * sequence counter and the active history generation.
  *
  * Indexes are created on first use, once per client and set of collections.
  */
@@ -123,16 +132,25 @@ export class MongoDBSession implements Session {
     attributeClient(client);
 
     const db = client.db(database);
-    // The generation selects which history is visible, and the messages must be at least as
-    // current as it. Both are read from the primary whatever read preference the client uses.
-    this.#sessions = db.collection<SessionDocument>(sessionsCollection, {
+    // Use primary, causal-compatible reads regardless of the caller's client defaults.
+    const readConcern = client.readConcern?.level;
+    const collectionOptions: CollectionOptions = {
       ...DECODE_OPTIONS,
       readPreference: "primary",
-    });
-    this.#messages = db.collection<MessageDocument>(messagesCollection, {
-      ...DECODE_OPTIONS,
-      readPreference: "primary",
-    });
+      // Older servers can fall back to local when afterClusterTime is set without a level.
+      readConcern:
+        readConcern === "available" || readConcern === "linearizable"
+          ? LOCAL_READ_CONCERN
+          : (client.readConcern ?? { level: "majority" }),
+    };
+    this.#sessions = db.collection<SessionDocument>(
+      sessionsCollection,
+      collectionOptions,
+    );
+    this.#messages = db.collection<MessageDocument>(
+      messagesCollection,
+      collectionOptions,
+    );
     this.#namespaceKey = JSON.stringify([
       database,
       sessionsCollection,
@@ -177,22 +195,83 @@ export class MongoDBSession implements Session {
       return [];
     }
 
-    let generation = await this.#getGeneration();
+    return this.#client.withSession(
+      { causalConsistency: true },
+      async (session) => {
+        try {
+          return await this.#readHistory(maxItems, session);
+        } catch (error) {
+          if (!this.#canFallbackToLocal(error)) {
+            throw error;
+          }
+          return this.#readHistory(maxItems, session, LOCAL_READ_CONCERN);
+        }
+      },
+    );
+  }
+
+  async #readHistory(
+    limit: number | undefined,
+    session: ClientSession,
+    readConcern?: ReadConcernLike,
+  ): Promise<AgentInputItem[]> {
+    let position = await this.#readPosition(session, readConcern);
+    let snapshotUnavailable = false;
     while (true) {
-      const items = await this.#readItems(generation, maxItems);
-      // A concurrent clear deletes the documents this read was scanning, which can leave gaps
-      // in the result. The generation it advances first shows that it happened.
-      const currentGeneration = await this.#getGeneration();
-      if (currentGeneration === generation) {
+      const generation = integerOr(position?._generation, 0);
+      const nextSeq = position?._seq;
+      const items = await this.#readItems(
+        generation,
+        limit,
+        session,
+        readConcern,
+      );
+      // A causal reread detects a publication seen by a scan that straddled commit.
+      position = await this.#readPosition(session, readConcern);
+      if (integerOr(position?._generation, 0) !== generation) {
+        continue;
+      }
+      if (position?._seq === nextSeq) {
         return items;
       }
-      generation = currentGeneration;
+      if (snapshotUnavailable) {
+        throw new UserError(
+          "Could not read stable MongoDB session history during concurrent writes. Enable majority reads or retry when writers are idle.",
+        );
+      }
+      // A standalone scan already sees complete groups: each append writes one document.
+      try {
+        const snapshot = await this.#tryTransaction(
+          async (transaction) => {
+            const metadata = await this.#readPosition(transaction);
+            return this.#readItems(
+              integerOr(metadata?._generation, 0),
+              limit,
+              transaction,
+            );
+          },
+          "snapshot",
+          session,
+        );
+        return snapshot ?? items;
+      } catch (error) {
+        if (
+          !(error instanceof MongoServerError) ||
+          error.code !== 72 ||
+          !(await this.#getTopology()).sharded
+        ) {
+          throw error;
+        }
+        snapshotUnavailable = true;
+      }
     }
   }
 
   async #readItems(
     generation: number,
     limit: number | undefined,
+    session: ClientSession,
+    readConcern?: ReadConcernLike,
   ): Promise<AgentInputItem[]> {
     const query: Filter<MessageDocument> = {
       session_id: this.sessionId,
@@ -200,7 +279,10 @@ export class MongoDBSession implements Session {
     };
 
     if (limit === undefined) {
-      const docs = await this.#messages.find(query).sort({ seq: 1 }).toArray();
+      const docs = await this.#messages
+        .find(query, { session, readConcern })
+        .sort({ seq: 1 })
+        .toArray();
       return decodeDocuments(docs);
     }
 
@@ -209,7 +291,7 @@ export class MongoDBSession implements Session {
     let window = limit;
     while (true) {
       const docs = await this.#messages
-        .find(query)
+        .find(query, { session, readConcern })
         .sort({ seq: -1 })
         .limit(window)
         .toArray();
@@ -229,45 +311,158 @@ export class MongoDBSession implements Session {
     if (items.length === 0) {
       return;
     }
+    const chunks = chunkItems(items.map(serializeItem), this.sessionId);
     await this.#ensureIndexes();
+    if (chunks.length === 1) {
+      await this.#writeChunks(chunks, "append");
+    } else if (
+      (await this.#tryTransaction((session) =>
+        this.#writeChunks(chunks, "append", session),
+      )) === undefined
+    ) {
+      throw new UserError(TRANSACTIONS_REQUIRED);
+    }
+  }
 
-    // Serialize first so an item that cannot be stored does not consume sequence numbers.
-    const serialized = items.map(serializeItem);
+  /**
+   * Publish a leading compaction marker and its suffix without resetting the session identity.
+   * Standalone servers append the replay window instead of retiring the existing records.
+   */
+  async replaceHistoryWithCompaction(items: AgentInputItem[]): Promise<void> {
+    this.#assertOpen();
+    if (items[0]?.type !== "compaction") {
+      throw new UserError(
+        "Compaction history must start with a compaction marker.",
+      );
+    }
+
+    if (
+      items.some(
+        (item) =>
+          item?.type === "compaction" &&
+          !protocol.CompactionItem.safeParse(item).success,
+      )
+    ) {
+      throw new UserError(
+        "Invalid compaction marker; check its ID and encrypted_content.",
+      );
+    }
+    const chunks = chunkItems(items.map(serializeItem), this.sessionId);
+    await this.#ensureIndexes();
+    const generation = await this.#tryTransaction((session) =>
+      this.#writeChunks(chunks, "replace", session),
+    );
+    if (generation === undefined) {
+      if (chunks.length > 1) {
+        throw new UserError(TRANSACTIONS_REQUIRED);
+      }
+      await this.#writeChunks(chunks, "append");
+      return;
+    }
+    await this.#deleteOlderGenerations(generation);
+  }
+
+  async #tryTransaction<T>(
+    operation: (session: ClientSession) => Promise<T>,
+    readConcern: "local" | "snapshot" = "local",
+    causalSession?: ClientSession,
+  ): Promise<T | undefined> {
+    if (!(await this.#getTopology()).transactions) {
+      return undefined;
+    }
+    const run = (session: ClientSession) =>
+      session.withTransaction(() => operation(session), {
+        readPreference: "primary",
+        readConcern: { level: readConcern },
+        // A replacement must survive failover before cleanup can delete older generations.
+        writeConcern: { ...this.#sessions.writeConcern, w: "majority" },
+      });
+    return causalSession ? run(causalSession) : this.#client.withSession(run);
+  }
+
+  #getTopology(): Promise<{ transactions: boolean; sharded: boolean }> {
+    let topology = clientTopologies.get(this.#client);
+    if (!topology) {
+      const client = this.#client;
+      topology = (async () => {
+        const admin = client.db("admin");
+        let hello: Document;
+        try {
+          hello = await admin.command(
+            { hello: 1 },
+            { readPreference: "primary" },
+          );
+        } catch (error) {
+          if (!(error instanceof MongoServerError) || error.code !== 59) {
+            throw error;
+          }
+          hello = await admin.command(
+            { isMaster: 1 },
+            { readPreference: "primary" },
+          );
+        }
+        client.once("serverDescriptionChanged", () => {
+          clientTopologies.delete(client);
+        });
+        const sharded = hello.msg === "isdbgrid";
+        return { transactions: Boolean(hello.setName) || sharded, sharded };
+      })();
+      clientTopologies.set(client, topology);
+      void topology.catch(() => clientTopologies.delete(client));
+    }
+    return topology;
+  }
+
+  async #writeChunks(
+    chunks: string[][],
+    mode: "append" | "replace",
+    session?: ClientSession,
+  ): Promise<number> {
     const now = new Date();
+    const replacing = mode === "replace";
+    const count = chunks.reduce((total, chunk) => total + chunk.length, 0);
 
     // Reserve a block of sequence numbers. The counter orders groups across writers and
     // processes, which insertion time and ObjectIds cannot do reliably.
-    const session = await this.#sessions.findOneAndUpdate(
+    const metadata = await this.#sessions.findOneAndUpdate(
       { session_id: this.sessionId },
       {
         $setOnInsert: {
           session_id: this.sessionId,
           created_at: now,
-          _generation: 0,
+          ...(replacing ? {} : { _generation: 0 }),
         },
         $set: { updated_at: now },
-        $inc: { _seq: serialized.length },
+        $inc: { _seq: count, ...(replacing ? { _generation: 1 } : {}) },
       },
-      { upsert: true, returnDocument: "after" },
+      { upsert: true, returnDocument: "after", session },
     );
-    const lastSeq = integerOr(session?._seq, serialized.length) - 1;
-
-    // One document is the commit boundary for the group.
-    await this.#messages.insertOne({
+    const generation = integerOr(metadata?._generation, replacing ? 1 : 0);
+    let seq = integerOr(metadata?._seq, count) - count - 1;
+    const documents = chunks.map((chunk) => ({
       session_id: this.sessionId,
-      seq: lastSeq,
-      generation: integerOr(session?._generation, 0),
-      message_data: serialized,
-    });
+      seq: (seq += chunk.length),
+      generation,
+      message_data: chunk,
+    }));
+    if (documents.length === 1) {
+      await this.#messages.insertOne(documents[0], { session });
+    } else {
+      await this.#messages.insertMany(documents, { session });
+    }
+    return generation;
   }
 
   async popItem(): Promise<AgentInputItem | undefined> {
     await this.#ensureIndexes();
-    // The generation lives in the sessions collection, so it is read once to select the live
-    // documents. A clear that lands after this read overlaps the pop, so returning an item
-    // from the history it hid is a valid ordering. Nothing runs after the claim that could
-    // fail and lose the claimed item.
-    const generation = await this.#getGeneration();
+    return this.#client.withSession({ causalConsistency: true }, (session) =>
+      this.#popItem(session),
+    );
+  }
+
+  async #popItem(session: ClientSession): Promise<AgentInputItem | undefined> {
+    const { position, readConcern } = await this.#startHistoryRead(session);
+    let generation = integerOr(position?._generation, 0);
 
     while (true) {
       // Atomically claim the last item of the newest document. Concurrent pops therefore
@@ -279,10 +474,19 @@ export class MongoDBSession implements Session {
           message_data: { $ne: [] },
         },
         [{ $set: { message_data: WITHOUT_LAST_ITEM } }],
-        { sort: { seq: -1 }, returnDocument: "before" },
+        { sort: { seq: -1 }, returnDocument: "before", session },
       );
       if (!doc) {
-        return undefined;
+        // A replacement may have removed the generation selected before this claim.
+        const current = integerOr(
+          (await this.#readPosition(session, readConcern))?._generation,
+          0,
+        );
+        if (current === generation) {
+          return undefined;
+        }
+        generation = current;
+        continue;
       }
 
       const raw = doc.message_data;
@@ -323,17 +527,23 @@ export class MongoDBSession implements Session {
         $set: { updated_at: now },
         $inc: { _generation: 1 },
       },
-      { upsert: true, returnDocument: "after" },
+      {
+        upsert: true,
+        returnDocument: "after",
+        writeConcern: { ...this.#sessions.writeConcern, w: "majority" },
+      },
     );
-    const generation = integerOr(session?._generation, 1);
+    await this.#deleteOlderGenerations(integerOr(session?._generation, 1));
+  }
 
+  async #deleteOlderGenerations(generation: number): Promise<void> {
     // The hidden documents are no longer readable, so deleting them is best effort.
     await ignoreFailure(
       this.#messages.deleteMany({
         session_id: this.sessionId,
         $or: [
           { generation: { $lt: generation } },
-          { generation: { $exists: false } },
+          { generation: { $in: [null] } },
         ],
       }),
     );
@@ -389,12 +599,39 @@ export class MongoDBSession implements Session {
     namespaces.add(this.#namespaceKey);
   }
 
-  async #getGeneration(): Promise<number> {
-    const session = await this.#sessions.findOne(
-      { session_id: this.sessionId },
-      { projection: { _id: 0, _generation: 1 } },
+  async #startHistoryRead(session: ClientSession): Promise<{
+    position: SessionDocument | null;
+    readConcern?: ReadConcernLike;
+  }> {
+    try {
+      return { position: await this.#readPosition(session) };
+    } catch (error) {
+      if (!this.#canFallbackToLocal(error)) {
+        throw error;
+      }
+      return {
+        position: await this.#readPosition(session, LOCAL_READ_CONCERN),
+        readConcern: LOCAL_READ_CONCERN,
+      };
+    }
+  }
+
+  #canFallbackToLocal(error: unknown): boolean {
+    return (
+      !this.#client.readConcern?.level &&
+      error instanceof MongoServerError &&
+      error.code === 148 // ReadConcernMajorityNotEnabled on older servers.
     );
-    return integerOr(session?._generation, 0);
+  }
+
+  #readPosition(
+    session: ClientSession,
+    readConcern?: ReadConcernLike,
+  ): Promise<SessionDocument | null> {
+    return this.#sessions.findOne(
+      { session_id: this.sessionId },
+      { projection: { _id: 0, _generation: 1, _seq: 1 }, session, readConcern },
+    );
   }
 }
 
@@ -471,6 +708,49 @@ function serializeItem(item: AgentInputItem): string {
     );
   }
   return serialized;
+}
+
+function chunkItems(serialized: string[], sessionId: string): string[][] {
+  const overhead = BSON.calculateObjectSize({
+    _id: new BSON.ObjectId(),
+    session_id: sessionId,
+    seq: Number.MAX_SAFE_INTEGER,
+    generation: Number.MAX_SAFE_INTEGER,
+    message_data: [],
+  });
+  // A BSON string array entry adds type, index, length and string terminators.
+  const sizes = serialized.map((item) => Buffer.byteLength(item) + 7);
+  const total = sizes.reduce(
+    (bytes, size, index) => bytes + size + String(index).length,
+    overhead,
+  );
+  if (total <= MAX_DOCUMENT_BYTES) {
+    return [serialized];
+  }
+
+  const chunks: string[][] = [];
+  let chunk: string[] = [];
+  let bytes = overhead;
+  for (const [index, item] of serialized.entries()) {
+    const size = sizes[index];
+    if (overhead + size + 1 > MAX_DOCUMENT_BYTES) {
+      throw new UserError(
+        "A single session item exceeds MongoDB's 16 MB document limit. Pass images and files by file ID or URL instead of inline base64.",
+      );
+    }
+    if (
+      chunk.length > 0 &&
+      bytes + size + String(chunk.length).length > TARGET_CHUNK_BYTES
+    ) {
+      chunks.push(chunk);
+      chunk = [];
+      bytes = overhead;
+    }
+    bytes += size + String(chunk.length).length;
+    chunk.push(item);
+  }
+  chunks.push(chunk);
+  return chunks;
 }
 
 function decodeItem(raw: unknown): AgentInputItem | undefined {
