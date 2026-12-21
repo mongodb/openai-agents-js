@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Base checks only, or base checks plus both MongoDB topologies"
+        type: choice
+        options: [base, strict]
+        default: base
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  base:
+    name: Base checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+
+  integration:
+    name: Integration (${{ matrix.topology }})
+    needs: base
+    if: vars.CI_STRICT == 'true' || inputs.mode == 'strict'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [standalone, replica-set]
+    env:
+      AGENTS_MONGODB_TEST_URL: ${{ matrix.topology == 'replica-set' && 'mongodb://127.0.0.1:27017/?replicaSet=ci' || 'mongodb://127.0.0.1:27017/?directConnection=true' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Start MongoDB
+        env:
+          TOPOLOGY: ${{ matrix.topology }}
+        run: |
+          args=(--bind_ip_all)
+          if [[ "$TOPOLOGY" == "replica-set" ]]; then
+            args+=(--replSet ci)
+          fi
+          docker run --detach --name mongodb --publish 127.0.0.1:27017:27017 mongo:8.0 "${args[@]}"
+      - name: Wait for MongoDB
+        run: |
+          for ((attempt = 0; attempt < 60; attempt++)); do
+            if docker exec mongodb mongosh --quiet --eval \
+              'quit(db.adminCommand({ ping: 1 }).ok === 1 ? 0 : 1)' >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs mongodb
+          exit 1
+      - name: Initialize replica set and wait for its primary
+        if: matrix.topology == 'replica-set'
+        run: |
+          docker exec mongodb mongosh --quiet --eval \
+            'if (rs.initiate({ _id: "ci", members: [{ _id: 0, host: "127.0.0.1:27017" }] }).ok !== 1) quit(1)'
+          for ((attempt = 0; attempt < 60; attempt++)); do
+            if docker exec mongodb mongosh --quiet --eval \
+              'quit(db.hello().isWritablePrimary ? 0 : 1)' >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs mongodb
+          exit 1
+      - run: npm run test:live
+      - name: MongoDB logs
+        if: failure()
+        run: docker logs mongodb
+      - name: Stop MongoDB
+        if: always()
+        run: docker rm --force mongodb
+
+  result:
+    name: CI result
+    if: always()
+    needs: [base, integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce the selected test mode
+        env:
+          BASE_RESULT: ${{ needs.base.result }}
+          INTEGRATION_RESULT: ${{ needs.integration.result }}
+          STRICT: ${{ vars.CI_STRICT == 'true' || inputs.mode == 'strict' }}
+        run: |
+          if [[ "$BASE_RESULT" != "success" ]]; then
+            echo "::error::Base checks did not pass."
+            exit 1
+          fi
+          if [[ "$STRICT" == "true" && "$INTEGRATION_RESULT" != "success" ]]; then
+            echo "::error::Strict mode requires both MongoDB integration jobs to pass."
+            exit 1
+          fi
+          echo "CI passed (strict=$STRICT)."

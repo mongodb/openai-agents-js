@@ -45,6 +45,23 @@ npm install
 npm run check   # typecheck, lint, format check, unit tests
 ```
 
+### CI modes
+
+The `CI` workflow runs base checks and a production build on every pull request and push to `main`.
+
+| Mode   | Local command          | MongoDB required | Checks                                          |
+| ------ | ---------------------- | ---------------- | ----------------------------------------------- |
+| Base   | `npm run check`        | No               | Typecheck, lint, formatting, unit/package tests |
+| Strict | `npm run check:strict` | Yes              | Base checks plus live MongoDB integration tests |
+
+Base checks explicitly exclude live tests, even when `AGENTS_MONGODB_TEST_URL` is set. Strict checks require that variable and fail when it is missing, the server cannot be reached, or a live test fails. Locally, strict checks test the deployment selected by the URL.
+
+To run strict CI, open **Actions > CI > Run workflow** and select `strict`. To mandate strict runs automatically for pull requests and pushes to `main`, set the repository Actions variable `CI_STRICT` to `true` under **Settings > Secrets and variables > Actions > Variables**. Leave it unset or set it to `false` for base mode; a manual strict run still requires integration tests.
+
+Strict CI starts separate MongoDB 8.0 containers for standalone and single-node replica-set tests. Both topology jobs must pass; they need no Atlas account or secrets. This does not test multi-node failover or sharded deployments.
+
+Configure branch protection or a ruleset to require the **CI result** status check. It requires successful base checks and, in strict mode, successful completion of both integration jobs; skipped or cancelled integration jobs cannot satisfy strict mode. These workflows do not change repository protection settings.
+
 ## Local setup and testing with MongoDB Atlas
 
 The unit tests use an in-memory driver and need no server. The live suite runs the same behavior tests against a real MongoDB deployment and is skipped unless `AGENTS_MONGODB_TEST_URL` is set.
