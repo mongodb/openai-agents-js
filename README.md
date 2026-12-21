@@ -2,6 +2,10 @@
 
 MongoDB integrations for the [OpenAI Agents SDK for TypeScript](https://github.com/openai/openai-agents-js).
 
+> [!NOTE]
+> To connect AI development tools to Atlas, see the
+> [MongoDB MCP Server getting-started guide](https://www.mongodb.com/docs/mcp-server/get-started/).
+
 ## Session store
 
 `MongoDBSession` implements the SDK's `Session` interface on MongoDB, so a run's conversation history persists across processes and restarts.
@@ -51,9 +55,11 @@ npm install
 npm run check   # typecheck, lint, format check, unit tests
 ```
 
-### CI modes
+### CI
 
-The `CI` workflow runs base checks and a production build on every pull request and push to `main`.
+The `CI` workflow runs base checks, a production build, and both MongoDB integration
+topologies on every pull request and push to `main`. It can also be started manually from
+the Actions tab.
 
 | Mode   | Local command          | MongoDB required | Checks                                          |
 | ------ | ---------------------- | ---------------- | ----------------------------------------------- |
@@ -62,11 +68,13 @@ The `CI` workflow runs base checks and a production build on every pull request 
 
 Base checks explicitly exclude live tests, even when `AGENTS_MONGODB_TEST_URL` is set. Strict checks require that variable and fail when it is missing, the server cannot be reached, or a live test fails. Locally, strict checks test the deployment selected by the URL.
 
-To run strict CI, open **Actions > CI > Run workflow** and select `strict`. To mandate strict runs automatically for pull requests and pushes to `main`, set the repository Actions variable `CI_STRICT` to `true` under **Settings > Secrets and variables > Actions > Variables**. Leave it unset or set it to `false` for base mode; a manual strict run still requires integration tests.
+CI starts separate MongoDB 8.0 containers for standalone and single-node replica-set
+tests. Both topology jobs must pass and need no Atlas account or secrets. This does not
+test multi-node failover or sharded deployments.
 
-Strict CI starts separate MongoDB 8.0 containers for standalone and single-node replica-set tests. Both topology jobs must pass; they need no Atlas account or secrets. This does not test multi-node failover or sharded deployments.
-
-Configure branch protection or a ruleset to require the **CI result** status check. It requires successful base checks and, in strict mode, successful completion of both integration jobs; skipped or cancelled integration jobs cannot satisfy strict mode. These workflows do not change repository protection settings.
+Configure branch protection or a ruleset to require the **CI result** status check. It
+requires successful base checks and both integration jobs; skipped or cancelled jobs cannot
+satisfy CI. This workflow does not change repository protection settings.
 
 ## Local setup and testing with MongoDB Atlas
 
