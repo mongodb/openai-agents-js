@@ -75,6 +75,65 @@ describe("MongoDBSession with an in-memory client", () => {
       },
     );
 
+    test.each([
+      ["database", { $ne: null }],
+      ["database", ""],
+      ["database", "admin"],
+      ["database", "other.db"],
+      ["sessionsCollection", { $ne: null }],
+      ["sessionsCollection", ""],
+      ["sessionsCollection", "system.users"],
+      ["sessionsCollection", "agent$sessions"],
+      ["messagesCollection", null],
+      ["messagesCollection", "system.messages"],
+    ])(
+      "rejects an unsafe %s value before touching the client: %j",
+      (option, value) => {
+        expect(
+          () =>
+            new MongoDBSession({
+              client: asClient(client),
+              [option]: value,
+            }),
+        ).toThrow(/must be/);
+        expect(client.metadataCalls).toEqual([]);
+        expect(client.databases.size).toBe(0);
+      },
+    );
+
+    test("rejects overlapping session and message collections", () => {
+      expect(
+        () =>
+          new MongoDBSession({
+            client: asClient(client),
+            sessionsCollection: "history",
+            messagesCollection: "history",
+          }),
+      ).toThrow("must be different");
+      expect(client.metadataCalls).toEqual([]);
+      expect(client.databases.size).toBe(0);
+    });
+
+    test("redacts the session id from MongoDB errors", async () => {
+      const sessionId = "sensitive-session-id";
+      const session = open(sessionId);
+      const raw = new MongoServerError({
+        code: 11000,
+        message: `E11000 duplicate key for session_id: "${sessionId}"`,
+        keyPattern: { session_id: 1 },
+        keyValue: { session_id: sessionId },
+      });
+      vi.spyOn(sessions(), "createIndex").mockRejectedValueOnce(raw);
+
+      const error = await session.getItems().catch((caught) => caught);
+
+      expect(error).toBeInstanceOf(MongoServerError);
+      expect(error).not.toBe(raw);
+      expect(error.message).not.toContain(sessionId);
+      expect(error.errorResponse).not.toHaveProperty("keyValue");
+      expect(error.code).toBe(11000);
+    });
+
     test("reads the generation and the messages from the primary", () => {
       open("primary");
 
@@ -175,6 +234,17 @@ describe("MongoDBSession with an in-memory client", () => {
         expect(FakeMongoClient.instances).toHaveLength(before);
       },
     );
+
+    test("rejects unsafe namespace options before creating a client", () => {
+      const before = FakeMongoClient.instances.length;
+
+      expect(() =>
+        MongoDBSession.fromUri("mongodb://localhost:27017", {
+          database: "admin",
+        }),
+      ).toThrow("database");
+      expect(FakeMongoClient.instances).toHaveLength(before);
+    });
 
     test("forwards the database and collection options", async () => {
       const session = MongoDBSession.fromUri("mongodb://localhost:27017", {
