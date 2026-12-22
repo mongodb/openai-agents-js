@@ -29,7 +29,8 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "session-store/README.md"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
