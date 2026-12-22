@@ -1,0 +1,59 @@
+name: Release readiness
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-readiness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  readiness:
+    name: ABX readiness (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Check release readiness
+        id: readiness
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NO_COLOR: "1"
+        run: |
+          uvx --from git+https://github.com/mongodb-labs/abx-release-tools@24dff51f0cee1264b4dbdf8f11fd57a96729005f \
+            abx-release check --github 2>&1 | tee "$RUNNER_TEMP/abx-readiness.txt"
+      - name: Report readiness without treating missing onboarding as a pass
+        if: always() && steps.readiness.outcome != 'skipped' && steps.readiness.outcome != ''
+        env:
+          CHECK_OUTCOME: ${{ steps.readiness.outcome }}
+        run: |
+          {
+            echo "## ABX release readiness (advisory)"
+            if [[ "$CHECK_OUTCOME" == "success" ]]; then
+              echo "No errors reported. Inspect warnings and skipped checks; this is not release approval."
+            else
+              echo "Readiness check did not pass. Resolve the findings before enabling releases."
+            fi
+            echo "This read-only job cannot verify settings that require administrative access."
+            echo '```text'
+            cat "$RUNNER_TEMP/abx-readiness.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

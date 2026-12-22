@@ -1,0 +1,84 @@
+name: Release dry run
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Packed package smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Pack without publishing
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-package"
+          npm pack --pack-destination "$RUNNER_TEMP/release-package"
+      - name: Install into an isolated consumer
+        # Fresh consumer resolution is the test; direct peer versions are pinned.
+        run: | # zizmor: ignore[adhoc-packages]
+          sdk=$(node -p "require('./package.json').devDependencies['@openai/agents-core']")
+          driver=$(node -p "require('./package.json').devDependencies.mongodb")
+          npm install --prefix "$RUNNER_TEMP/package-consumer" --ignore-scripts --no-audit --no-fund \
+            "$RUNNER_TEMP"/release-package/*.tgz "@openai/agents-core@$sdk" "mongodb@$driver"
+      - name: Verify the installed package and consumer types
+        run: |
+          cd "$RUNNER_TEMP/package-consumer"
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { existsSync } from "node:fs";
+          import { dirname, join } from "node:path";
+          import { fileURLToPath } from "node:url";
+          import { MongoClient } from "mongodb";
+          import { MongoDBSession } from "@mongodb/openai-agents-js/session-store";
+
+          const root = dirname(fileURLToPath(import.meta.resolve("@mongodb/openai-agents-js/package.json")));
+          for (const file of [
+            "README.md", "LICENSE", "session-store/README.md",
+            "dist/session-store/src/index.js", "dist/session-store/src/index.d.ts",
+          ]) {
+            assert(existsSync(join(root, file)), `Missing packaged file: ${file}`);
+          }
+          for (const file of ["tests", "scripts", ".github", "session-store/src"]) {
+            assert(!existsSync(join(root, file)), `Unexpected packaged source: ${file}`);
+          }
+          const client = new MongoClient("mongodb://127.0.0.1:27017");
+          try {
+            const session = new MongoDBSession({ client, sessionId: "package-smoke" });
+            assert.equal(await session.getSessionId(), "package-smoke");
+          } finally {
+            await client.close();
+          }
+          JS
+          cat > consumer.mts <<'TS'
+          import { MongoClient } from "mongodb";
+          import {
+            MongoDBSession,
+            type MongoDBSessionOptions,
+          } from "@mongodb/openai-agents-js/session-store";
+          const options: MongoDBSessionOptions = {
+            client: new MongoClient("mongodb://127.0.0.1:27017"),
+            sessionId: "package-smoke",
+          };
+          export const session = new MongoDBSession(options);
+          TS
+          "$GITHUB_WORKSPACE/node_modules/.bin/tsc" --noEmit --strict --skipLibCheck \
+            --module nodenext --moduleResolution nodenext --target es2022 consumer.mts
+          echo "Package installed, imported, constructed and typechecked without publishing." >> "$GITHUB_STEP_SUMMARY"
+          echo "This is a package rehearsal, not signing, publication, or release approval." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-dry-run-${{ github.sha }}
+          path: ${{ runner.temp }}/release-package/*.tgz
+          if-no-files-found: error
+          retention-days: 14
