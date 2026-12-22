@@ -2,6 +2,7 @@ node_modules/
 dist/
 coverage/
 tmp/
+*/interop/
 .env
 .env.*
 !.env.example
@@ -23,3 +24,6 @@ Thumbs.db
 
 # Preliminary design docs, not part of the public repo
 docs/
+
+# Local release notes and checklists
+RELEASE_CHECKLIST.md
