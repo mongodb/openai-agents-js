@@ -45,7 +45,6 @@
     "format:check": "prettier --check .",
     "check": "npm run typecheck && npm run lint && npm run format:check && npm run test:unit",
     "check:strict": "npm run check && npm run test:live",
-    "sbom:generate": "tsx scripts/sbom.ts",
     "prepare": "husky"
   },
   "lint-staged": {

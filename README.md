@@ -52,30 +52,6 @@ Actions tab.
 See [session-store/README.md](session-store/README.md) for the integration's
 API, security guidance, local Atlas setup, and live-test instructions.
 
-## Dependency inventories (SBOM)
-
-```sh
-npm ci
-npm run sbom:generate
-```
-
-This uses npm's native, lockfile-only CycloneDX output and validates package
-identity and dependency references. It writes two ignored files:
-
-- `.sbom/all.cyclonedx.json`: the complete build/test dependency inventory.
-- `.sbom/peer-runtime.cyclonedx.json`: the locked test resolution of the declared
-  peers and their transitive dependencies, excluding unrelated development tools.
-
-The peers are supplied by consumers, not bundled by this package. The second
-inventory is **not** a list of every possible consumer resolution. Do not generate
-it with `--omit=dev`: our peers are also development dependencies, so npm would
-omit them. Generation fails if non-peer runtime dependencies are introduced,
-until the projection is updated to include them.
-
-Required CI base checks generate both inventories. The **SBOM** workflow also
-generates them every Monday and on manual runs, retaining only those two files
-as GitHub artifacts for 14 days. Generation needs no release credentials.
-
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE).

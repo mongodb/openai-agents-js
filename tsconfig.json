@@ -13,7 +13,6 @@
     "*/examples/**/*.ts",
     "*/tests/**/*.ts",
     "tests/**/*.ts",
-    "scripts/**/*.ts",
     "vitest.config.ts"
   ]
 }
