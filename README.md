@@ -76,31 +76,6 @@ Required CI base checks generate both inventories. The **SBOM** workflow also
 generates them every Monday and on manual runs, retaining only those two files
 as GitHub artifacts for 14 days. Generation needs no release credentials.
 
-### Enable Kondukto uploads
-
-The optional upload job uses the pinned
-[ABX setup and SBOM actions](https://abx-release-tools.readthedocs.io/en/latest/scanning.html)
-and SilkBomb 2.0. Before requesting an upload:
-
-1. Complete [ABX AWS onboarding](https://abx-release-tools.readthedocs.io/en/latest/onboarding.html#onboarding-aws-secret)
-   and Kondukto onboarding for `mongodb_openai-agents-js`, including ECR access.
-2. Create the GitHub `release` environment, restrict deployments to `main`, and
-   configure required reviewers. Add environment secrets `AWS_ROLE_ARN` and
-   `AWS_SECRET_ID`, and variable `AWS_REGION_NAME` (normally `us-east-1`).
-   Restrict the AWS OIDC role trust to this repository's `release` environment.
-3. Populate the referenced AWS Secrets Manager JSON with `kondukto-token`.
-   The pinned ABX setup action also requires `garasign-username`,
-   `garasign-password`, and `gpg-key-id`, even for this SBOM-only job.
-4. Dispatch **SBOM** from `main` with `upload_to_kondukto` enabled and verify the
-   `main` inventory in Kondukto. A requested upload fails if configuration is
-   missing; generation-only runs do not claim a scan.
-
-Weekly runs remain generation-only. Uploads require an explicit trusted-main
-dispatch and environment approval, and consume the same run's peer-runtime
-artifact. Scan output is not published as a public artifact. This workflow does
-not publish npm packages, sign releases, archive assets to S3, or establish that
-all vulnerabilities have been resolved.
-
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE).
