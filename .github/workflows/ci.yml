@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
@@ -27,6 +29,29 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run build
+
+  workflows:
+    name: Workflow checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Lint workflows
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # v1.7.12
+      - name: Audit workflows with zizmor
+        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        with:
+          version: "1.33.1"
+          advanced-security: false
+          online-audits: false
+
+  package:
+    name: Package dry run
+    needs: base
+    # Keep this reference compatible with the pinned actionlint version.
+    uses: ./.github/workflows/release-dry-run.yml # zizmor: ignore[self-repository]
 
   integration:
     name: Integration (${{ matrix.topology }})
@@ -41,6 +66,8 @@ jobs:
       AGENTS_MONGODB_TEST_URL: ${{ matrix.topology == 'replica-set' && 'mongodb://127.0.0.1:27017/?replicaSet=ci' || 'mongodb://127.0.0.1:27017/?directConnection=true' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
@@ -91,7 +118,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [base, integration]
+    needs: [base, workflows, package, integration]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -99,6 +126,8 @@ jobs:
         env:
           BASE_RESULT: ${{ needs.base.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
+          WORKFLOW_RESULT: ${{ needs.workflows.result }}
+          PACKAGE_RESULT: ${{ needs.package.result }}
         run: |
           if [[ "$BASE_RESULT" != "success" ]]; then
             echo "::error::Base checks did not pass."
@@ -106,6 +135,14 @@ jobs:
           fi
           if [[ "$INTEGRATION_RESULT" != "success" ]]; then
             echo "::error::Both MongoDB integration jobs must pass."
+            exit 1
+          fi
+          if [[ "$WORKFLOW_RESULT" != "success" ]]; then
+            echo "::error::Workflow checks did not pass."
+            exit 1
+          fi
+          if [[ "$PACKAGE_RESULT" != "success" ]]; then
+            echo "::error::Package dry run did not pass."
             exit 1
           fi
           echo "All CI checks passed."
