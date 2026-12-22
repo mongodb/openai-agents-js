@@ -1,0 +1,83 @@
+name: SBOM
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      upload_to_kondukto:
+        description: Upload to Kondukto through ABX (main only; requires release onboarding)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbom-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    name: Generate SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Restrict authenticated uploads to main
+        if: inputs.upload_to_kondukto && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Kondukto uploads must be dispatched from main."
+          exit 1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+      - name: Generate complete dependency inventory
+        run: npm sbom --sbom-format=cyclonedx --package-lock-only > sbom.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom.json
+          if-no-files-found: error
+          retention-days: 14
+
+  scan:
+    name: Upload through ABX SilkBomb
+    needs: generate
+    if: github.event_name == 'workflow_dispatch' && inputs.upload_to_kondukto && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require release configuration
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          AWS_SECRET_ID: ${{ secrets.AWS_SECRET_ID }}
+          AWS_REGION_NAME: ${{ vars.AWS_REGION_NAME }}
+        run: |
+          if [[ -z "$AWS_ROLE_ARN" || -z "$AWS_SECRET_ID" || -z "$AWS_REGION_NAME" ]]; then
+            echo "::error::Configure release secrets AWS_ROLE_ARN and AWS_SECRET_ID, and variable AWS_REGION_NAME."
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-${{ github.sha }}
+          path: .
+      - name: Set up ABX release environment
+        uses: mongodb-labs/abx-release-tools/actions/setup@24dff51f0cee1264b4dbdf8f11fd57a96729005f
+        with:
+          aws_role_arn: ${{ secrets.AWS_ROLE_ARN }}
+          aws_region_name: ${{ vars.AWS_REGION_NAME }}
+          aws_secret_id: ${{ secrets.AWS_SECRET_ID }}
+      - name: Update and augment SBOM
+        uses: mongodb-labs/abx-release-tools/actions/sbom@24dff51f0cee1264b4dbdf8f11fd57a96729005f
+        with:
+          sbom_in_path: sbom.json
